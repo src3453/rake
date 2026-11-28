@@ -1,0 +1,57 @@
+// Rake arrays (`Array<T>`). Each array variable owns one Scratch list,
+// indices start at 0, and assignment copies the items.
+use Scratch.Events.*
+
+enum Suit {
+    Hearts,
+    Spades,
+}
+
+var scores: Array<int> = [30, 10, 20]
+const names: Array<text> = ["Ada", "Grace", "Linus"]
+var flags: Array<bool> = []
+var suits: Array<Suit> = [Suit.Spades]
+
+fn total() -> int {
+    var sum: int = 0
+    var i: int = 0
+    while i < scores.length() {
+        sum += scores[i]
+        i++
+    }
+    return sum
+}
+
+warp fn sortScores() {
+    // Insertion sort on the module-scope array.
+    var i: int = 1
+    while i < scores.length() {
+        var j: int = i
+        while j > 0 && scores[j - 1] > scores[j] {
+            var swap: int = scores[j]
+            scores[j] = scores[j - 1]
+            scores[j - 1] = swap
+            j--
+        }
+        i++
+    }
+}
+
+event greenFlag {
+    scores.push(5)
+    scores.insert(0, 50)
+    scores[1] += 1
+    sortScores()
+    Scratch.Looks.say("total = " + text(total()))
+
+    var backup: Array<int> = scores
+    scores.removeAt(0)
+    scores = [scores[1], scores[0]]
+    flags.push(scores.contains(20))
+    suits.push(Suit.Hearts)
+
+    if names.indexOf("Grace") == 1 && flags[0] {
+        Scratch.Looks.say(names[1] + " has " + text(backup.length()) + " backups")
+    }
+    backup.clear()
+}

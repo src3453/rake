@@ -13,6 +13,8 @@ cargo run --bin rake -- examples/match.rk -o outputs/match.sb3
 cargo run --bin rake -- examples/scratch_lists.rk -o outputs/scratch_lists.sb3
 cargo run --bin rake -- examples/events.rk -o outputs/events.sb3
 cargo run --bin rake -- examples/macros.rk -o outputs/macros.sb3
+cargo run --bin rake -- examples/arrays.rk -o outputs/arrays.sb3
+cargo run --bin rake -- examples/text.rk -o outputs/text.sb3
 cargo run --bin rake -- examples/basic.rk --emit-ir outputs/basic.ir
 cargo run --bin rake -- examples/basic.rk --emit-json outputs/basic.json
 cargo run --bin rake -- ide/templates/default/scenes/main.rks -o outputs/scene.sb3
@@ -100,7 +102,7 @@ while score < limit {
 }
 ```
 
-`int`、`float`、`bool`、`text`、`Scratch.Generics.Value`、変数、型注釈と型推論、算術・比較・論理演算、`if`、`while`、`match`を実装しています。`;` は任意です。`while` はScratchの「〜まで繰り返す」ブロックと条件反転へ変換します。
+`int`、`float`、`bool`、`text`、`Scratch.Generics.Value`、配列 `Array<T>`、変数、型注釈と型推論、算術・比較・論理演算、`if`、`while`、`match`を実装しています。`;` は任意です。`while` はScratchの「〜まで繰り返す」ブロックと条件反転へ変換します。
 
 ## 演算子と型変換
 
@@ -139,6 +141,54 @@ Scratch.Looks.say("count = " + text(count))
 ```
 
 全体の例は [examples/operators.rk](examples/operators.rk) を参照してください。
+
+## 配列
+
+`Array<T>` は要素型 `T`（`int`、`float`、`bool`、`text`、enum、`Scratch.Generics.Value`）の配列です。配列変数1つにつきScratchリストを1つ作り、モジュール直下の配列はStageのリスト、関数やイベント内の配列は実行先Spriteのリストになります。添字は `text[i]` と同じく0始まりで、Scratchの1始まりの添字へ変換します。
+
+```rake
+var scores: Array<int> = [30, 10, 20]
+var empty: Array<text> = []   // 空の [] には型注釈が必要
+
+scores.push(5)                // 末尾に追加
+scores.insert(0, 50)          // 0番目の前に挿入
+scores[1] += 1                // 要素の代入と複合代入
+scores.removeAt(0)
+var n: int = scores.length()
+var has: bool = scores.contains(20)
+var at: int = scores.indexOf(20)   // 0始まり。なければ -1
+var backup: Array<int> = scores    // 要素をコピー（値の意味）
+scores.clear()
+```
+
+配列の代入は要素をコピーします。代入後の2つの配列は独立し、`xs = [xs[1], xs[0]]` のように右辺が代入先を読む場合も正しく入れ替わります。`const` の配列は変更できません。範囲外の読み出しは空文字列になり（Scratchと同じ）、負のリテラル添字はコンパイルエラーです。`contains` と `indexOf` はScratchの比較を使うため、`text` の大文字・小文字を区別しません（区別するときは `Text.equalsExact` で比べます）。`==` による配列の比較、関数の引数・戻り値やクラスフィールドとしての配列、配列の入れ子はまだ使えません。全体の例は [examples/arrays.rk](examples/arrays.rk)、Scratchへの対応表と文字列・バイト列の設計は [仕様書の5.5.1節と5.5.2節](scratch3_language_feature_spec.md) を参照してください。
+
+## テキストの完全一致と文字コード
+
+Scratchの「=」は大文字・小文字を区別せず、数値として読める文字列は数値として比べます（`"1.0" == "1"` も真）。Rakeの `text == text` もこの動作のままです。区別が必要なときは組み込みの `Text` ライブラリを使います。`from` や `use` による読み込みは不要で、ファイルが `Text.` を使うと自動で読み込まれ、使った関数だけがwarp付きカスタムブロックとして出力されます。
+
+| 関数 | 結果 |
+| --- | --- |
+| `Text.equalsExact(a, b)` | 大文字・小文字を区別し、数値として比べない一致判定 |
+| `Text.isUpper(c)` / `Text.isLower(c)` | `c` が英大文字／英小文字1文字か |
+| `Text.codeAt(s, i)` | 0始まりの位置 `i` の文字のASCIIコード（範囲外やASCII 32〜126以外は `-1`） |
+| `Text.fromCode(n)` | コード32〜126の文字（それ以外は `""`） |
+| `Text.toUpper(s)` / `Text.toLower(s)` | ASCII英字を大文字／小文字にした文字列 |
+
+```rake
+if !Text.equalsExact("rake", "Rake") {
+    Scratch.Looks.say(Text.fromCode(Text.codeAt("a", 0) - 32))   // "A"
+}
+```
+
+Scratchには大文字・小文字を調べるブロックがないため、`equalsExact`、`isUpper`、`isLower`、`codeAt` はコスチューム名での切り替えが完全一致であることを利用します。これらを使うSpriteには補助コスチューム `__rake_text_base` と `A`〜`Z` が追加され、判定中だけ切り替えて元に戻します（warp内なので描画されません）。そのため次の制約があります。
+
+- Stageスクリプトでは使えません（背景の切り替えが「背景が〜になったとき」を起動するため）。`fromCode`、`toUpper`、`toLower` はStageでも使えます。
+- `a` のような英小文字1文字の名前のコスチュームがあるとコンパイルエラーになります。
+- 補助コスチュームは「次のコスチュームにする」の循環に含まれます。アニメーションするSpriteでは番号で切り替えてください。
+- 判定するのはASCII英字だけです。
+
+自分で `ns Text` などを宣言したファイルでは、組み込みの `Text` は読み込まれません。例は [examples/text.rk](examples/text.rk) を参照してください。
 
 ## enum
 
@@ -197,7 +247,7 @@ event reset {
 
 変数の格納先は宣言位置で分けます。モジュール直下の変数はScratchのStage共有変数へ、関数内や制御ブロック内の変数は実行先Spriteの変数へ割り当てます。関数引数はScratchカスタムブロック引数です。Sprite変数は呼び出しごとのフレームではないため、同じSprite上で複数のスクリプトが並行して同じ関数を使う場合のローカル状態分離は今後の対応項目です。
 
-`fn` の関数宣言と呼び出し（`int` / `float` / `bool` / `text` / enum / `Scratch.Generics.Value` の引数と戻り値）はScratchカスタムブロックへ変換します。戻り値は `fn add(a: int, b: int) -> int` のように型を宣言し、関数本体で `return a + b` と書きます。戻り値はコンパイル時に自動生成されるScratch変数へ保存され、式の中でも呼び出せます。戻り値あり関数はすべての経路で `return` が必要です。戻り値あり関数の再帰呼び出しは未対応です。Rake配列と `for` は未対応です。コンパイラは独自VMを出力せず、Scratch標準ブロックへ直接変換します。
+`fn` の関数宣言と呼び出し（`int` / `float` / `bool` / `text` / enum / `Scratch.Generics.Value` の引数と戻り値）はScratchカスタムブロックへ変換します。戻り値は `fn add(a: int, b: int) -> int` のように型を宣言し、関数本体で `return a + b` と書きます。戻り値はコンパイル時に自動生成されるScratch変数へ保存され、式の中でも呼び出せます。戻り値あり関数はすべての経路で `return` が必要です。戻り値あり関数の再帰呼び出しは未対応です。配列（`Array<T>`）は関数の引数・戻り値にまだ使えません。`for` は未対応です。コンパイラは独自VMを出力せず、Scratch標準ブロックへ直接変換します。
 
 `warp fn updateFast() { ... }` のように `fn` の前へ `warp` を付けると、そのカスタムブロックは画面を再描画せずに実行するScratchのwarpオプションを有効にします。
 
@@ -254,7 +304,7 @@ event greenFlag {
 }
 ```
 
-`from "lib/math" use *` は、ライブラリのトップレベルにある宣言をすべて取り込みます。参照できるのは、そのファイルが直接 `from` したライブラリの宣言だけです（ライブラリがさらに読み込んだものは見えません）。ライブラリに書けるのは `use` / `from` / `ns` / `class` / `enum` / `fn` だけで、循環インポートはエラーになります。出力されるのは使われた関数だけです。シーンで同じスプライトの複数のスクリプトが同じライブラリを使っても、カスタムブロックは1つにまとめられます。詳しい規則は [scratch3_language_feature_spec.md](scratch3_language_feature_spec.md) の 4.7 節を参照してください。
+`from "lib/math" use *` は、ライブラリのトップレベルにある宣言をすべて取り込みます。参照できるのは、そのファイルが直接 `from` したライブラリの宣言だけです（ライブラリがさらに読み込んだものは見えません）。ライブラリに書けるのは `use` / `from` / `ns` / `class` / `enum` / `fn` と、リテラルだけを要素に持つ `const` 配列（プロジェクトにリストの初期値として書き出され、実行時の初期化をしません）だけで、循環インポートはエラーになります。出力されるのは使われた関数だけです。シーンで同じスプライトの複数のスクリプトが同じライブラリを使っても、カスタムブロックは1つにまとめられます。詳しい規則は [scratch3_language_feature_spec.md](scratch3_language_feature_spec.md) の 4.7 節を参照してください。
 
 組み込みブロックは `Scratch.Motion`、`Scratch.Looks`、`Scratch.Sound`、`Scratch.Events`、`Scratch.Control`、`Scratch.Sensing`、`Scratch.Operators` にあります。呼び出しは対応する標準 opcode のScratchブロックとして出力し、引数の個数と真偽値入力を型検査します。メニュー入力を取る主要なターゲット選択ブロックとbroadcastも利用できます。回転APIは `rotate()` / `rotateCW()` が時計回り、`rotateCCW()` が反時計回りです。Pen と Music の拡張ブロックは `Scratch.Extension.Pen` と `Scratch.Extension.Music` にあります。拡張ブロックを使うと、コンパイラは `.sb3` の `extensions` に必要な拡張IDだけを記録します。
 

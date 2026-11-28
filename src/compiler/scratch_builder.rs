@@ -251,9 +251,158 @@ impl ScratchBuilder {
             if first.is_none() {
                 first = Some(current.clone());
             }
-            previous = Some(current);
+            // A statement may emit a chain of blocks; continue after its last one.
+            previous = Some(self.chain_tail(&current));
         }
         Ok(first)
+    }
+
+    /// The last block of the stack that starts at `id`.
+    fn chain_tail(&self, id: &str) -> String {
+        let mut tail = id.to_string();
+        while let Some(next) = self.blocks[&tail]["next"].as_str() {
+            tail = next.to_string();
+        }
+        tail
+    }
+
+    /// Scratch's `LIST` field for the list that stores an array variable.
+    fn array_list_field(array: &Expr) -> Result<Value, String> {
+        match &array.kind {
+            ExprKind::Name {
+                symbol: Some(symbol),
+                ..
+            } if symbol.ty.is_array() => Ok(json!({"LIST": [symbol.scratch_name, symbol.id]})),
+            _ => Err("internal error: unresolved array reference".to_string()),
+        }
+    }
+
+    /// A list block on an array, such as `data_addtolist`.
+    fn array_block(&mut self, opcode: &str, array: &Expr, parent: &str) -> Result<String, String> {
+        let fields = Self::array_list_field(array)?;
+        Ok(self.block(opcode, Some(parent), false, fields))
+    }
+
+    /// The Scratch input for a 0-based Rake index, converted to Scratch's 1-based
+    /// index. Literal indices are converted at compile time.
+    fn one_based_index_input(&mut self, index: &Expr, parent: &str) -> Result<Value, String> {
+        if let ExprKind::Number(value) = &index.kind {
+            if let Ok(number) = value.parse::<i64>() {
+                return Ok(json!([1, [7, (number + 1).to_string()]]));
+            }
+        }
+        let mut one_based = make_binary(
+            "+",
+            index.clone(),
+            Expr {
+                kind: ExprKind::Number("1".to_string()),
+                token: index.token.clone(),
+                ty: Some(Type::Int),
+            },
+            index.token.clone(),
+        );
+        one_based.ty = Some(Type::Int);
+        let reporter = self.reporter(&one_based, parent)?;
+        Ok(json!([3, reporter, [7, "1"]]))
+    }
+
+    /// Emit `item (index + 1) of list`, comparing bool items like bool variables.
+    fn array_item_reporter(&mut self, array: &Expr, index: &Expr, parent: &str) -> Result<String, String> {
+        let boolean = matches!(array.ty, Some(Type::Array(ArrayElement::Bool)));
+        let item_parent = if boolean {
+            self.block("operator_equals", Some(parent), false, json!({}))
+        } else {
+            parent.to_string()
+        };
+        let item = self.array_block("data_itemoflist", array, &item_parent)?;
+        let index_input = self.one_based_index_input(index, &item)?;
+        self.input(&item, "INDEX", index_input);
+        if !boolean {
+            return Ok(item);
+        }
+        self.input(&item_parent, "OPERAND1", json!([3, item, [10, ""]]));
+        self.input(&item_parent, "OPERAND2", json!([1, [10, "1"]]));
+        Ok(item_parent)
+    }
+
+    fn array_statement(
+        &mut self,
+        array: &Expr,
+        method: ArrayMethod,
+        arguments: &[Expr],
+        parent: &str,
+    ) -> Result<String, String> {
+        let (opcode, index, value) = match (method, arguments) {
+            (ArrayMethod::Push, [value]) => ("data_addtolist", None, Some(value)),
+            (ArrayMethod::Insert, [index, value]) => ("data_insertatlist", Some(index), Some(value)),
+            (ArrayMethod::RemoveAt, [index]) => ("data_deleteoflist", Some(index), None),
+            (ArrayMethod::Clear, []) => ("data_deletealloflist", None, None),
+            _ => {
+                return Err(format!(
+                    "internal error: unsupported array command {}",
+                    method.name()
+                ));
+            }
+        };
+        let id = self.array_block(opcode, array, parent)?;
+        if let Some(index) = index {
+            let input = self.one_based_index_input(index, &id)?;
+            self.input(&id, "INDEX", input);
+        }
+        if let Some(value) = value {
+            let input = self.value_input(value, &id)?;
+            self.input(&id, "ITEM", input);
+        }
+        Ok(id)
+    }
+
+    /// Replace `target` with the items of `source`:
+    /// delete all of target; set counter to 0; repeat length of source { change counter by 1; add item counter of source to target }.
+    fn array_copy(
+        &mut self,
+        source: &Symbol,
+        target: &Symbol,
+        counter: &Symbol,
+        token: &Token,
+        parent: &str,
+    ) -> Result<String, String> {
+        let name = |symbol: &Symbol| Expr {
+            kind: ExprKind::Name {
+                value: symbol.source_name.clone(),
+                symbol: Some(symbol.clone()),
+            },
+            token: token.clone(),
+            ty: Some(symbol.ty),
+        };
+        let (source, target) = (name(source), name(target));
+        let clear = self.array_block("data_deletealloflist", &target, parent)?;
+        let reset = self.block(
+            "data_setvariableto",
+            Some(&clear),
+            false,
+            json!({"VARIABLE": [counter.scratch_name, counter.id]}),
+        );
+        self.input(&reset, "VALUE", json!([1, [10, "0"]]));
+        self.blocks.get_mut(&clear).unwrap()["next"] = json!(reset);
+        let repeat = self.block("control_repeat", Some(&reset), false, json!({}));
+        self.blocks.get_mut(&reset).unwrap()["next"] = json!(repeat);
+        let length = self.array_block("data_lengthoflist", &source, &repeat)?;
+        self.input(&repeat, "TIMES", json!([3, length, [6, "10"]]));
+        let step = self.block(
+            "data_changevariableby",
+            Some(&repeat),
+            false,
+            json!({"VARIABLE": [counter.scratch_name, counter.id]}),
+        );
+        self.input(&step, "VALUE", json!([1, [4, "1"]]));
+        self.input(&repeat, "SUBSTACK", json!([2, step]));
+        let add = self.array_block("data_addtolist", &target, &step)?;
+        self.blocks.get_mut(&step).unwrap()["next"] = json!(add);
+        let item = self.array_block("data_itemoflist", &source, &add)?;
+        let position = self.variable_reporter(counter, &item);
+        self.input(&item, "INDEX", json!([3, position, [7, "1"]]));
+        self.input(&add, "ITEM", json!([3, item, [10, ""]]));
+        Ok(clear)
     }
 
     fn procedure_mutation(info: &FunctionInfo) -> Value {
@@ -274,7 +423,7 @@ impl ScratchBuilder {
                 Type::Bool => "false",
                 Type::Text | Type::Any | Type::ScratchValue => "",
                 Type::Int | Type::Float | Type::Class(_) | Type::Enum(_) => "0",
-                Type::ScratchList => unreachable!("Scratch lists cannot be procedure arguments"),
+                Type::ScratchList | Type::Array(_) => unreachable!("lists cannot be procedure arguments"),
             })
             .collect::<Vec<_>>();
         json!({
@@ -624,6 +773,51 @@ impl ScratchBuilder {
             Stmt::Match { .. } => {
                 Err("internal error: match statement was not lowered".to_string())
             }
+            Stmt::ArrayCall {
+                array,
+                method,
+                arguments,
+                ..
+            } => self.array_statement(array, *method, arguments, parent),
+            Stmt::IndexAssign {
+                token,
+                array,
+                index,
+                operator,
+                value,
+            } => {
+                let id = self.array_block("data_replaceitemoflist", array, parent)?;
+                let index_input = self.one_based_index_input(index, &id)?;
+                self.input(&id, "INDEX", index_input);
+                let element = match array.ty {
+                    Some(Type::Array(element)) => element.ty(),
+                    _ => return Err("internal error: untyped array assignment".to_string()),
+                };
+                let assigned = if let Some(binary) = compound_assignment_operator(operator) {
+                    let current = Expr {
+                        kind: ExprKind::Index {
+                            object: Box::new(array.clone()),
+                            index: Box::new(index.clone()),
+                        },
+                        token: token.clone(),
+                        ty: Some(element),
+                    };
+                    let mut updated = make_binary(binary, current, value.clone(), token.clone());
+                    updated.ty = Some(element);
+                    updated
+                } else {
+                    value.clone()
+                };
+                let input = self.value_input(&assigned, &id)?;
+                self.input(&id, "ITEM", input);
+                Ok(id)
+            }
+            Stmt::ArrayCopy {
+                token,
+                source,
+                target,
+                counter,
+            } => self.array_copy(source, target, counter, token, parent),
             _ => Err("internal error: unresolved variable binding".to_string()),
         }
     }
@@ -706,10 +900,12 @@ impl ScratchBuilder {
             ExprKind::Name {
                 symbol: Some(symbol),
                 ..
-            } if symbol.ty != Type::ScratchList => Ok(self.variable_reporter(symbol, parent)),
+            } if symbol.ty != Type::ScratchList && !symbol.ty.is_array() => {
+                Ok(self.variable_reporter(symbol, parent))
+            }
             ExprKind::Name {
                 symbol: Some(_), ..
-            } => Err("internal error: Scratch list handles are not reporters".to_string()),
+            } => Err("internal error: lists are not reporters".to_string()),
             ExprKind::Name { .. } => {
                 Err("internal error: unresolved variable reference".to_string())
             }
@@ -780,31 +976,43 @@ impl ScratchBuilder {
                 Ok(id)
             }
             ExprKind::Convert { target, operand } => self.conversion_reporter(*target, operand, parent),
+            ExprKind::Index { object, index } if object.ty.is_some_and(Type::is_array) => {
+                self.array_item_reporter(object, index, parent)
+            }
+            ExprKind::ArrayCall {
+                array,
+                method,
+                arguments,
+            } => match (method, arguments.as_slice()) {
+                (ArrayMethod::Length, []) => self.array_block("data_lengthoflist", array, parent),
+                (ArrayMethod::Contains, [value]) => {
+                    let id = self.array_block("data_listcontainsitem", array, parent)?;
+                    let input = self.value_input(value, &id)?;
+                    self.input(&id, "ITEM", input);
+                    Ok(id)
+                }
+                // Scratch returns a 1-based position or 0; Rake returns a 0-based index or -1.
+                (ArrayMethod::IndexOf, [value]) => {
+                    let id = self.block("operator_subtract", Some(parent), false, json!({}));
+                    let position = self.array_block("data_itemnumoflist", array, &id)?;
+                    let input = self.value_input(value, &position)?;
+                    self.input(&position, "ITEM", input);
+                    self.input(&id, "NUM1", json!([3, position, [4, "0"]]));
+                    self.input(&id, "NUM2", json!([1, [4, "1"]]));
+                    Ok(id)
+                }
+                _ => Err(format!(
+                    "internal error: unsupported array query {}",
+                    method.name()
+                )),
+            },
+            ExprKind::ArrayLiteral(_) => {
+                Err("internal error: array literals are only valid in array assignments".to_string())
+            }
             ExprKind::Index { object, index } => {
                 // Rake indexes text from 0; Scratch's letter block counts from 1.
                 let id = self.block("operator_letter_of", Some(parent), false, json!({}));
-                let letter = match &index.kind {
-                    ExprKind::Number(value) if value.parse::<i64>().is_ok() => {
-                        json!([1, [7, (value.parse::<i64>().unwrap() + 1).to_string()]])
-                    }
-                    _ => {
-                        let one_based = Expr {
-                            kind: ExprKind::Binary {
-                                operator: "+".to_string(),
-                                left: index.clone(),
-                                right: Box::new(Expr {
-                                    kind: ExprKind::Number("1".to_string()),
-                                    token: index.token.clone(),
-                                    ty: Some(Type::Int),
-                                }),
-                            },
-                            token: index.token.clone(),
-                            ty: Some(Type::Int),
-                        };
-                        let reporter = self.reporter(&one_based, &id)?;
-                        json!([3, reporter, [7, "1"]])
-                    }
-                };
+                let letter = self.one_based_index_input(index, &id)?;
                 self.input(&id, "LETTER", letter);
                 let string = self.value_input(object, &id)?;
                 self.input(&id, "STRING", string);

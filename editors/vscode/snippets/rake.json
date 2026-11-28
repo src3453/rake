@@ -119,6 +119,32 @@
     ],
     "description": "Create a Stage-wide Scratch list"
   },
+  "Array declaration": {
+    "prefix": "array",
+    "body": "var ${1:items}: Array<${2:int}> = [${3}]",
+    "description": "Declare a Rake array (stored in its own Scratch list, 0-based indices)"
+  },
+  "Array index loop": {
+    "prefix": "arrayloop",
+    "body": [
+      "var ${2:i}: int = 0",
+      "while ${2:i} < ${1:items}.length() {",
+      "\t${0:Scratch.Looks.say(${1:items}[${2:i}])}",
+      "\t${2:i}++",
+      "}"
+    ],
+    "description": "Visit every item of a Rake array by index"
+  },
+  "Exact text comparison": {
+    "prefix": "textexact",
+    "body": "Text.equalsExact(${1:left}, ${2:right})",
+    "description": "Compare text with letter case (Scratch's == ignores case); call from a sprite script"
+  },
+  "Character code": {
+    "prefix": "textcode",
+    "body": "Text.codeAt(${1:value}, ${2:0})",
+    "description": "ASCII code of the character at a 0-based index, or -1"
+  },
   "Scratch list get": {
     "prefix": "listget",
     "body": "${1:inventory}.get(${2:1})",

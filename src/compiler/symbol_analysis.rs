@@ -428,6 +428,19 @@ fn collect_expression_symbols(source: &str, expression: &Expr, output: &mut Vec<
                 }
             }
         }
+        ExprKind::ArrayLiteral(items) => {
+            for item in items {
+                collect_expression_symbols(source, item, output);
+            }
+        }
+        ExprKind::ArrayCall {
+            array, arguments, ..
+        } => {
+            collect_expression_symbols(source, array, output);
+            for argument in arguments {
+                collect_expression_symbols(source, argument, output);
+            }
+        }
         ExprKind::Number(_)
         | ExprKind::Boolean(_)
         | ExprKind::Text(_)
@@ -662,6 +675,43 @@ fn collect_statement_symbols(
                     }
                 }
             }
+            Stmt::IndexAssign {
+                array,
+                index,
+                value,
+                ..
+            } => {
+                if let ExprKind::Name {
+                    symbol: Some(symbol),
+                    ..
+                } = &array.kind
+                {
+                    output.push(symbol_occurrence(source, &array.token, symbol, false, true));
+                } else {
+                    collect_expression_symbols(source, array, output);
+                }
+                collect_expression_symbols(source, index, output);
+                collect_expression_symbols(source, value, output);
+            }
+            Stmt::ArrayCall {
+                array,
+                method,
+                arguments,
+                ..
+            } => {
+                match &array.kind {
+                    ExprKind::Name {
+                        symbol: Some(symbol),
+                        ..
+                    } if method.mutates() => {
+                        output.push(symbol_occurrence(source, &array.token, symbol, false, true));
+                    }
+                    _ => collect_expression_symbols(source, array, output),
+                }
+                for argument in arguments {
+                    collect_expression_symbols(source, argument, output);
+                }
+            }
             _ => {}
         }
     }
@@ -733,7 +783,10 @@ pub fn analyze_symbols_in_project(
     context: Option<&ModuleContext>,
 ) -> Result<Vec<SymbolOccurrence>, String> {
     let tokens = lex(source)?;
-    let mut statements = if scan_module_imports(&tokens).is_empty() {
+    let uses_text_runtime = tokens
+        .windows(2)
+        .any(|pair| pair[0].kind == TokenKind::Identifier && pair[0].text == "Text" && pair[1].text == ".");
+    let mut statements = if scan_module_imports(&tokens).is_empty() && !uses_text_runtime {
         Parser::new(tokens).parse()?
     } else {
         // Imports that cannot be loaded stay unresolved instead of failing analysis.

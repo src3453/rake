@@ -140,6 +140,35 @@ fn hover_result(document: &Document, position: Position) -> Value {
                 });
             }
         }
+        if let Some(function) = text_function_at(&tokens, index) {
+            let note = if function.uses_costumes {
+                "\n\nReads letter case by switching to helper costumes inside a warp block, so it works only in sprite scripts; the sprite gets the costumes `__rake_text_base` and `A`-`Z`."
+            } else {
+                ""
+            };
+            return json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": format!("```rake\nText.{}\n```\n\n{}{note}", function.signature, function.description)
+                },
+                "range": {
+                    "start": {"line": token.line, "character": token.start_character},
+                    "end": {"line": token.line, "character": token.start_character + token.length}
+                }
+            });
+        }
+        if let Some((array_type, method)) = array_method_at(&tokens, index, &analyzed_occurrences) {
+            return json!({
+                "contents": {
+                    "kind": "markdown",
+                    "value": format!("```rake\n{array_type}.{}\n```\n\n{} Indices start at 0.", method.signature, method.description)
+                },
+                "range": {
+                    "start": {"line": token.line, "character": token.start_character},
+                    "end": {"line": token.line, "character": token.start_character + token.length}
+                }
+            });
+        }
         if scratch_list_constructor_at(&tokens, index) {
             return json!({
                 "contents": {
@@ -253,6 +282,16 @@ fn hover_result(document: &Document, position: Position) -> Value {
         (
             format!("private const {}: {}", occurrence.name, occurrence.ty),
             "Private constant class field.",
+        )
+    } else if occurrence.ty.starts_with("Array<") {
+        (
+            format!(
+                "{} {}: {}",
+                if occurrence.mutable { "var" } else { "const" },
+                occurrence.name,
+                occurrence.ty
+            ),
+            "Rake array stored in its own Scratch list. Indices start at 0, and assignment copies the items.",
         )
     } else if occurrence.mutable {
         (

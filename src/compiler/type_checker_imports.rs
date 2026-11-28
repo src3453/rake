@@ -54,6 +54,8 @@ impl TypeChecker {
 
     fn file_can_see(&self, from: u32, declared_in: u32) -> bool {
         from == declared_in
+            // The built-in `Text` library needs no import.
+            || self.module_names.get(&declared_in).map(String::as_str) == Some(TEXT_RUNTIME_MODULE)
             || self
                 .visible_files
                 .get(&from)

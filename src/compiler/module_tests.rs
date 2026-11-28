@@ -226,4 +226,31 @@ mod module_tests {
         // Without a location, imports stay unresolved instead of failing analysis.
         assert!(analyze_symbols(source).is_ok());
     }
+
+    #[test]
+    fn libraries_may_declare_literal_const_arrays_only() {
+        const WORDS_NS: &str = "ns Words { fn second() -> text { return WORDS[1] } }\n";
+        let directory = project(
+            "const-array",
+            &[
+                ("lib/words.rk", &format!("const WORDS: Array<text> = [\"a\", \"b\"]\n{WORDS_NS}")),
+                ("main.rk", "from \"lib/words\" use Words\nvar w: text = Words.second()\n"),
+            ],
+        );
+        let project_json = compile(&directory, "main.rk").expect("library const array compiles");
+        let lists = project_json["targets"][0]["lists"].as_object().unwrap();
+        assert!(lists.values().any(|list| list[0] == "WORDS" && list[1] == json!(["a", "b"])));
+
+        fs::write(directory.join("lib/words.rk"), format!("var WORDS: Array<text> = [\"a\"]\n{WORDS_NS}")).unwrap();
+        let error = compile(&directory, "main.rk").unwrap_err();
+        assert!(error.message.contains("const arrays of literal values"), "{}", error.message);
+        fs::write(
+            directory.join("lib/words.rk"),
+            format!("const WORDS: Array<text> = [Words.second()]\n{WORDS_NS}"),
+        )
+        .unwrap();
+        let error = compile(&directory, "main.rk").unwrap_err();
+        assert!(error.message.contains("only literal values"), "{}", error.message);
+        fs::remove_dir_all(&directory).unwrap();
+    }
 }

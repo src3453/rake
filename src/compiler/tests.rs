@@ -985,3 +985,263 @@ event Scratch.Events.greenFlag {
         }
     }
 }
+
+#[cfg(test)]
+mod array_tests {
+    use super::*;
+
+    fn project(source: &str) -> Value {
+        compile_source(source).expect("compile source").0
+    }
+
+    fn sprite_blocks(project: &Value) -> Vec<Value> {
+        project["targets"][1]["blocks"].as_object().unwrap().values().cloned().collect()
+    }
+
+    fn blocks_with(project: &Value, opcode: &str) -> Vec<Value> {
+        sprite_blocks(project).into_iter().filter(|block| block["opcode"] == opcode).collect()
+    }
+
+    fn list_names(project: &Value, target: usize) -> Vec<String> {
+        project["targets"][target]["lists"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|list| list[0].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn module_arrays_are_stage_lists_and_local_arrays_are_sprite_lists() {
+        let project = project(
+            "var scores: Array<int> = [1, 2]\nfn f() { var local: Array<text> = [\"a\"]\nlocal.push(\"b\") }\nf()",
+        );
+        assert_eq!(list_names(&project, 0), vec!["scores"]);
+        assert_eq!(list_names(&project, 1), vec!["local"]);
+        assert!(project["targets"][0]["variables"].as_object().unwrap().is_empty());
+        // Declarations clear the list and push each literal item at run time.
+        assert_eq!(blocks_with(&project, "data_deletealloflist").len(), 2);
+        assert_eq!(blocks_with(&project, "data_addtolist").len(), 4);
+    }
+
+    #[test]
+    fn indices_are_zero_based_and_shifted_for_scratch() {
+        let project = project(
+            "var xs: Array<int> = [5, 6]\nvar i: int = 0\nvar a: int = xs[1]\nvar b: int = xs[i]\nxs[0] = 7\nxs.insert(0, 1)\nxs.removeAt(1)",
+        );
+        let item = &blocks_with(&project, "data_itemoflist");
+        assert!(item.iter().any(|block| block["inputs"]["INDEX"] == json!([1, [7, "2"]])));
+        // A variable index becomes `i + 1`.
+        assert!(item.iter().any(|block| block["inputs"]["INDEX"][0] == json!(3)));
+        assert_eq!(blocks_with(&project, "data_replaceitemoflist")[0]["inputs"]["INDEX"], json!([1, [7, "1"]]));
+        assert_eq!(blocks_with(&project, "data_insertatlist")[0]["inputs"]["INDEX"], json!([1, [7, "1"]]));
+        assert_eq!(blocks_with(&project, "data_deleteoflist")[0]["inputs"]["INDEX"], json!([1, [7, "2"]]));
+    }
+
+    #[test]
+    fn index_of_returns_zero_based_or_minus_one() {
+        let project = project("var xs: Array<text> = [\"a\"]\nvar at: int = xs.indexOf(\"a\")\nvar n: int = xs.length()\nvar has: bool = xs.contains(\"a\")");
+        let subtract = blocks_with(&project, "operator_subtract");
+        assert_eq!(subtract.len(), 1);
+        assert_eq!(subtract[0]["inputs"]["NUM2"], json!([1, [4, "1"]]));
+        assert_eq!(blocks_with(&project, "data_itemnumoflist").len(), 1);
+        assert_eq!(blocks_with(&project, "data_lengthoflist").len(), 1);
+        assert_eq!(blocks_with(&project, "data_listcontainsitem").len(), 1);
+    }
+
+    #[test]
+    fn assignment_copies_items_and_self_reads_use_a_temporary_list() {
+        let project = project(
+            "var xs: Array<int> = [1, 2]\nvar ys: Array<int> = xs\nxs = [xs[1], xs[0]]\nys = ys",
+        );
+        // ys = xs and the swap's temporary copy each loop over the source list.
+        assert_eq!(blocks_with(&project, "control_repeat").len(), 2);
+        assert!(list_names(&project, 1).iter().any(|name| name.starts_with("__rake_array_")));
+        let copy = &blocks_with(&project, "control_repeat")[0];
+        assert!(copy["inputs"]["SUBSTACK"][1].is_string());
+    }
+
+    #[test]
+    fn empty_literals_take_the_declared_type_and_ints_widen_to_floats() {
+        project("var xs: Array<float> = []\nxs = [1, 2.5]\nvar ys = [1, 2.5]\nxs = ys\nvar vs: Array<Scratch.Generics.Value> = [1, \"a\", true]");
+    }
+
+    #[test]
+    fn bool_items_compare_like_bool_variables() {
+        let project = project("var flags: Array<bool> = [true]\nif flags[0] { Scratch.Looks.say(\"on\") }");
+        let item = &blocks_with(&project, "data_itemoflist")[0];
+        let parent = item["parent"].as_str().unwrap();
+        assert_eq!(project["targets"][1]["blocks"][parent]["opcode"], "operator_equals");
+    }
+
+    #[test]
+    fn statements_after_multi_block_array_steps_stay_connected() {
+        let project = project("var xs: Array<int> = [1]\nvar ys: Array<int> = xs\nScratch.Looks.say(\"done\")");
+        let say = &blocks_with(&project, "looks_say")[0];
+        let previous = say["parent"].as_str().unwrap();
+        assert_eq!(project["targets"][1]["blocks"][previous]["opcode"], "control_repeat");
+    }
+
+    #[test]
+    fn rejects_invalid_array_uses() {
+        for (bad, message) in [
+            ("var xs = []", "cannot infer the item type of an empty array"),
+            ("var xs: Array<int> = [1, \"a\"]", "array item has type text"),
+            ("var xs: Array<int> = [1]\nvar t: text = xs[0]", "cannot initialize text"),
+            ("var xs: Array<int> = [1]\nvar v = xs[\"0\"]", "array index must be int"),
+            ("var xs: Array<int> = [1]\nvar v = xs[-1]", "negative indices are not supported"),
+            ("const xs: Array<int> = [1]\nxs.push(2)", "cannot modify const array"),
+            ("const xs: Array<int> = [1]\nxs[0] = 2", "cannot modify const array"),
+            ("var xs: Array<int> = [1]\nxs.length()", "must be used as an expression"),
+            ("var xs: Array<int> = [1]\nvar n = xs.push(1)", "does not return a value"),
+            ("var xs: Array<int> = [1]\nxs.append(1)", "has no method \"append\""),
+            ("var xs: Array<int> = [1]\nxs.push(\"a\")", "cannot pass text to push()"),
+            ("var xs: Array<int> = [1]\nvar ys: Array<text> = xs", "cannot initialize Array<text> with Array<int>"),
+            ("var xs: Array<int> = [1]\nvar b = xs == xs", "arrays cannot be compared"),
+            ("var xs: Array<int> = [1]\nxs += [2]", "arrays support only `=` assignment"),
+            ("var xs: Array<int> = [1]\nScratch.Looks.say(xs)", "cannot pass Array<int>"),
+            ("fn f(xs: Array<int>) {}", "array parameters are not supported yet"),
+            ("fn f() -> Array<int> { return [1] }", "functions cannot return arrays yet"),
+            ("class C { var xs: Array<int> = [1] }", "array class fields are not supported yet"),
+            ("var xs: Array<Array<int>> = []", "array elements must be"),
+            ("var word: text = \"ab\"\nword[0] = \"c\"", "text characters cannot be assigned"),
+        ] {
+            let error = compile_source(bad).unwrap_err();
+            assert!(error.contains(message), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn compiles_the_array_example() {
+        compile_source(include_str!("../../examples/arrays.rk")).expect("examples/arrays.rk compiles");
+    }
+}
+
+#[cfg(test)]
+mod text_runtime_tests {
+    use super::*;
+
+    fn project(source: &str) -> Value {
+        compile_source(source).expect("compile source").0
+    }
+
+    fn costume_names(project: &Value) -> Vec<String> {
+        project["targets"][1]["costumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|costume| costume["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn proccodes(project: &Value) -> Vec<String> {
+        let mut codes: Vec<String> = project["targets"][1]["blocks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|block| block["opcode"] == "procedures_prototype")
+            .map(|block| block["mutation"]["proccode"].as_str().unwrap().to_string())
+            .collect();
+        codes.sort();
+        codes
+    }
+
+    #[test]
+    fn text_functions_load_the_runtime_and_keep_only_used_functions() {
+        let project = project("var code: int = Text.codeAt(\"a\", 0)");
+        assert_eq!(proccodes(&project), vec!["Text.codeAt %s %n", "Text.isUpper %s"]);
+        // The ASCII table is written into the project instead of being built at run time.
+        let lists = project["targets"][0]["lists"].as_object().unwrap();
+        let table = lists.values().find(|list| list[0] == "__rake_lib_text_ascii").unwrap();
+        assert_eq!(table[1].as_array().unwrap().len(), 95);
+        assert_eq!(table[1][0], " ");
+        assert_eq!(table[1][94], "~");
+        // Locals of pruned functions such as toLower do not become variables.
+        let variables = project["targets"][1]["variables"].as_object().unwrap();
+        assert!(!variables.values().any(|entry| entry[0] == "__rake_lib_text_result"));
+        // Every runtime function is a warp custom block.
+        assert!(project["targets"][1]["blocks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|block| block["opcode"] == "procedures_prototype")
+            .all(|block| block["mutation"]["warp"] == "true"));
+    }
+
+    #[test]
+    fn case_reading_functions_add_helper_costumes() {
+        let with_case = project("var same: bool = Text.equalsExact(\"a\", \"A\")");
+        let names = costume_names(&with_case);
+        assert_eq!(names[0], "costume1");
+        assert_eq!(names[1], "__rake_text_base");
+        assert_eq!(names.len(), 28);
+        assert!(names.contains(&"Z".to_string()));
+
+        let without_case = project("var loud: text = Text.toUpper(\"a\") + Text.fromCode(65)");
+        assert_eq!(costume_names(&without_case), vec!["costume1"]);
+        assert!(!proccodes(&without_case).iter().any(|code| code.starts_with("Text.isUpper")));
+    }
+
+    #[test]
+    fn programs_without_text_or_with_their_own_text_namespace_do_not_load_it() {
+        let plain = project("var n: int = 1");
+        assert!(plain["targets"][0]["lists"].as_object().unwrap().is_empty());
+        let own = project("ns Text { fn codeAt(value: text, index: int) -> int { return 7 } }\nvar n: int = Text.codeAt(\"a\", 0)");
+        assert_eq!(proccodes(&own), vec!["Text.codeAt %s %n"]);
+        assert!(own["targets"][0]["lists"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn module_const_literal_arrays_are_prefilled_without_runtime_blocks() {
+        let project = project("enum E { A, B }\nconst xs: Array<int> = [1, -2]\nconst flags: Array<bool> = [true]\nconst es: Array<E> = [E.B]\nvar v: int = xs[0]");
+        let lists = project["targets"][0]["lists"].as_object().unwrap();
+        let contents = |name: &str| lists.values().find(|list| list[0] == name).unwrap()[1].clone();
+        assert_eq!(contents("xs"), json!([1, -2]));
+        assert_eq!(contents("flags"), json!([true]));
+        assert_eq!(contents("es"), json!([1]));
+        let opcodes: Vec<&str> = project["targets"][1]["blocks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|block| block["opcode"].as_str())
+            .collect();
+        assert!(!opcodes.contains(&"data_addtolist") && !opcodes.contains(&"data_deletealloflist"));
+        // `var` arrays and non-literal items are still set up at run time.
+        let runtime = super::array_tests_support::opcodes("var n: int = 1\nconst ys: Array<int> = [n]");
+        assert!(runtime.contains(&"data_addtolist".to_string()));
+    }
+
+    #[test]
+    fn string_literals_that_look_like_delimiters_parse_as_values() {
+        project("Scratch.Looks.say(\")\")\nconst xs: Array<text> = [\"]\", \",\"]");
+        project("macro! show(value) { Scratch.Looks.say(value) }\nshow!(\",\")");
+    }
+
+    #[test]
+    fn rejects_user_costumes_that_break_case_detection() {
+        assert!(check_text_costume_names(&[json!({"name": "a"})]).unwrap_err().contains("\"a\""));
+        assert!(check_text_costume_names(&[json!({"name": "A"}), json!({"name": "idle"})]).is_ok());
+        // An existing uppercase costume serves as its own helper.
+        let (helpers, _) = text_helper_costumes(&[json!({"name": "A"})]);
+        assert_eq!(helpers.len(), 26);
+    }
+
+    #[test]
+    fn compiles_the_text_example() {
+        compile_source(include_str!("../../examples/text.rk")).expect("examples/text.rk compiles");
+    }
+}
+
+#[cfg(test)]
+mod array_tests_support {
+    use super::*;
+
+    pub(super) fn opcodes(source: &str) -> Vec<String> {
+        compile_source(source).expect("compile source").0["targets"][1]["blocks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(|block| block["opcode"].as_str().map(str::to_string))
+            .collect()
+    }
+}

@@ -15,7 +15,7 @@ const RAKE_KEYWORDS = [
     'var', 'const', 'fn', 'warp', 'return', 'if', 'else', 'while', 'match', 'class', 'enum', 'ns', 'use', 'from', 'as',
     'public', 'private', 'self', 'event', 'send', 'macro'
 ];
-const RAKE_TYPES = ['int', 'float', 'bool', 'text'];
+const RAKE_TYPES = ['int', 'float', 'bool', 'text', 'Array'];
 
 const registerLanguages = monaco => {
     monaco.languages.register({id: 'rake', extensions: ['.rk'], aliases: ['Rake']});
@@ -46,6 +46,7 @@ const registerLanguages = monaco => {
             root: [
                 [/\/\/.*$/, 'comment'],
                 [/\bScratch(\.[A-Z]\w*)*/, 'namespace'],
+                [/\bText(?=\.(equalsExact|isUpper|isLower|codeAt|fromCode|toUpper|toLower)\b)/, 'namespace'],
                 [/[A-Za-z_]\w*(?=\s*!\s*\()/, 'macro'],
                 [/[a-z_]\w*(?=\s*\()/, {cases: {'@keywords': 'keyword', '@default': 'function'}}],
                 [/[A-Z]\w*/, 'type.identifier'],

@@ -1,0 +1,131 @@
+// Rake runtime library: exact (case-sensitive) text operations.
+//
+// The compiler loads this library automatically when a file uses `Text.` and does
+// not declare its own `Text`. Scratch compares text without regard to letter case,
+// so the case of a letter is read with the costume-name trick: switching to a
+// costume by name matches the name exactly. Sprites that use `isUpper`, `isLower`,
+// `codeAt`, or `equalsExact` get the helper costumes `__rake_text_base` and `A`-`Z`.
+// Every function is a warp custom block, so the costume switches are never drawn.
+
+// ASCII 32..126. The list is written into the project, so it needs no runtime setup.
+const __rake_lib_text_ascii: Array<text> = [
+    " ", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ";", "<", "=", ">", "?",
+    "@", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O",
+    "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "[", "\\", "]", "^", "_",
+    "`", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o",
+    "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "{", "|", "}", "~",
+]
+
+ns Text {
+    // Whether `character` is one uppercase ASCII letter (A-Z).
+    warp fn isUpper(character: text) -> bool {
+        if Scratch.Operators.length(character) != 1 {
+            return false
+        }
+        if !Scratch.Operators.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", character) {
+            return false
+        }
+        const __rake_lib_text_saved: float = Scratch.Looks.costumeNumber()
+        Scratch.Looks.switchCostumeTo("__rake_text_base")
+        const __rake_lib_text_base: float = Scratch.Looks.costumeNumber()
+        // Only a costume whose name is exactly `character` (an uppercase helper) matches.
+        Scratch.Looks.switchCostumeTo(character)
+        const __rake_lib_text_upper: bool = Scratch.Looks.costumeNumber() != __rake_lib_text_base
+        Scratch.Looks.switchCostumeTo(__rake_lib_text_saved)
+        return __rake_lib_text_upper
+    }
+
+    // Whether `character` is one lowercase ASCII letter (a-z).
+    warp fn isLower(character: text) -> bool {
+        if Scratch.Operators.length(character) != 1 {
+            return false
+        }
+        if !Scratch.Operators.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", character) {
+            return false
+        }
+        return !isUpper(character)
+    }
+
+    // The ASCII code of the character at a 0-based index, or -1 when the index is
+    // out of range or the character is not printable ASCII (32-126).
+    warp fn codeAt(value: text, index: int) -> int {
+        const __rake_lib_text_char: text = value[index]
+        if Scratch.Operators.length(__rake_lib_text_char) != 1 {
+            return -1
+        }
+        // Scratch finds letters case-insensitively, so a letter matches its uppercase entry.
+        const __rake_lib_text_position: int = __rake_lib_text_ascii.indexOf(__rake_lib_text_char)
+        if __rake_lib_text_position < 0 {
+            return -1
+        }
+        if __rake_lib_text_position >= 33 && __rake_lib_text_position <= 58 {
+            if !isUpper(__rake_lib_text_char) {
+                return __rake_lib_text_position + 64
+            }
+        }
+        return __rake_lib_text_position + 32
+    }
+
+    // The character with an ASCII code from 32 to 126, or "" for any other code.
+    warp fn fromCode(code: int) -> text {
+        if code < 32 || code > 126 {
+            return ""
+        }
+        return __rake_lib_text_ascii[code - 32]
+    }
+
+    // Whether two texts are equal, comparing letter case and never comparing as numbers.
+    warp fn equalsExact(left: text, right: text) -> bool {
+        if Scratch.Operators.length(left) != Scratch.Operators.length(right) {
+            return false
+        }
+        var __rake_lib_text_index: int = 0
+        while __rake_lib_text_index < Scratch.Operators.length(left) {
+            const __rake_lib_text_left: text = left[__rake_lib_text_index]
+            const __rake_lib_text_right: text = right[__rake_lib_text_index]
+            if __rake_lib_text_left != __rake_lib_text_right {
+                return false
+            }
+            if isUpper(__rake_lib_text_left) != isUpper(__rake_lib_text_right) {
+                return false
+            }
+            __rake_lib_text_index++
+        }
+        return true
+    }
+
+    // `value` with ASCII letters converted to uppercase. Needs no helper costumes.
+    warp fn toUpper(value: text) -> text {
+        var __rake_lib_text_result: text = ""
+        var __rake_lib_text_index: int = 0
+        while __rake_lib_text_index < Scratch.Operators.length(value) {
+            const __rake_lib_text_char: text = value[__rake_lib_text_index]
+            const __rake_lib_text_position: int = __rake_lib_text_ascii.indexOf(__rake_lib_text_char)
+            if __rake_lib_text_position >= 33 && __rake_lib_text_position <= 58 {
+                __rake_lib_text_result = __rake_lib_text_result + __rake_lib_text_ascii[__rake_lib_text_position]
+            } else {
+                __rake_lib_text_result = __rake_lib_text_result + __rake_lib_text_char
+            }
+            __rake_lib_text_index++
+        }
+        return __rake_lib_text_result
+    }
+
+    // `value` with ASCII letters converted to lowercase. Needs no helper costumes.
+    warp fn toLower(value: text) -> text {
+        var __rake_lib_text_result: text = ""
+        var __rake_lib_text_index: int = 0
+        while __rake_lib_text_index < Scratch.Operators.length(value) {
+            const __rake_lib_text_char: text = value[__rake_lib_text_index]
+            const __rake_lib_text_position: int = __rake_lib_text_ascii.indexOf(__rake_lib_text_char)
+            if __rake_lib_text_position >= 33 && __rake_lib_text_position <= 58 {
+                __rake_lib_text_result = __rake_lib_text_result + __rake_lib_text_ascii[__rake_lib_text_position + 32]
+            } else {
+                __rake_lib_text_result = __rake_lib_text_result + __rake_lib_text_char
+            }
+            __rake_lib_text_index++
+        }
+        return __rake_lib_text_result
+    }
+}

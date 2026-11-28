@@ -951,4 +951,73 @@ mod tests {
         );
         assert!(diagnostics[0]["message"].as_str().unwrap().contains("cannot index int"));
     }
+
+    #[test]
+    fn arrays_complete_hover_highlight_and_report_diagnostics() {
+        let text = "var scores: Array<int> = [1, 2]
+scores.push(3)
+scores.";
+        let methods = completion_items(
+            Some(&document(text)),
+            &json!({"position": {"line": 2, "character": 7}}),
+        );
+        for name in ["push", "insert", "removeAt", "clear", "length", "contains", "indexOf"] {
+            assert!(methods.iter().any(|item| item["label"] == name), "missing {name}");
+        }
+        assert!(!methods.iter().any(|item| item["label"] == "get"));
+
+        let types = completion_items(
+            Some(&document("var xs: A")),
+            &json!({"position": {"line": 0, "character": 9}}),
+        );
+        assert!(types.iter().any(|item| item["label"] == "Array"));
+
+        let source = "var scores: Array<int> = [1, 2]
+scores.push(3)";
+        let push_hover = hover_result(&document(source), Position { line: 1, character: 8 });
+        let value = push_hover["contents"]["value"].as_str().unwrap();
+        assert!(value.contains("Array<int>.push(value: T)"), "{value}");
+        let variable_hover = hover_result(&document(source), Position { line: 1, character: 1 });
+        assert!(variable_hover["contents"]["value"].as_str().unwrap().contains("var scores: Array<int>"));
+
+        let array_type = semantic_type_at(source, 0, 12);
+        let int_type = semantic_type_at(source, 0, 18);
+        assert!(array_type.is_some() && array_type == int_type);
+        let push_type = semantic_type_at(source, 1, 7);
+        let say_type = semantic_type_at("Scratch.Looks.say(1)", 0, 14);
+        assert!(push_type.is_some() && push_type == say_type);
+
+        let diagnostics = source_diagnostics("file:///test.rk", "const xs: Array<int> = []
+xs.push(1)", &HashMap::new());
+        assert!(diagnostics[0]["message"].as_str().unwrap().contains("cannot modify const array"));
+    }
+
+    #[test]
+    fn builtin_text_library_completes_hovers_and_checks() {
+        let text = "var code: int = Text.";
+        let functions = completion_items(
+            Some(&document(text)),
+            &json!({"position": {"line": 0, "character": 21}}),
+        );
+        for name in ["equalsExact", "isUpper", "isLower", "codeAt", "fromCode", "toUpper", "toLower"] {
+            assert!(functions.iter().any(|item| item["label"] == name), "missing {name}");
+        }
+        let source = "var code: int = Text.codeAt(\"a\", 0)";
+        let hover = hover_result(&document(source), Position { line: 0, character: 22 });
+        let value = hover["contents"]["value"].as_str().unwrap();
+        assert!(value.contains("Text.codeAt(value: text, index: int) -> int"), "{value}");
+        assert!(value.contains("sprite scripts"), "{value}");
+        assert!(source_diagnostics("file:///test.rk", source, &HashMap::new()).is_empty());
+        let diagnostics = source_diagnostics("file:///test.rk", "var code: text = Text.codeAt(\"a\", 0)", &HashMap::new());
+        assert!(diagnostics[0]["message"].as_str().unwrap().contains("cannot initialize text"));
+        let namespace_type = semantic_type_at(source, 0, 16);
+        let scratch_namespace = semantic_type_at("Scratch.Looks.say(1)", 0, 0);
+        assert!(namespace_type.is_some() && namespace_type == scratch_namespace);
+        let function_type = semantic_type_at(source, 0, 21);
+        assert!(function_type.is_some() && function_type == semantic_type_at("Scratch.Looks.say(1)", 0, 14));
+        // A file's own `Text` namespace replaces the built-in one.
+        let own = "ns Text { fn mine() {} }\nText.";
+        let own_items = completion_items(Some(&document(own)), &json!({"position": {"line": 1, "character": 5}}));
+        assert!(!own_items.iter().any(|item| item["label"] == "codeAt"));
+    }
 }

@@ -9,6 +9,42 @@
 /// itself; until then the nearest ancestor directory containing this file is used.
 pub const PROJECT_MANIFEST: &str = "rake-ide.json";
 
+/// The built-in library that implements `Text.*`, and its module name.
+const TEXT_RUNTIME_SOURCE: &str = include_str!("runtime/text.rk");
+const TEXT_RUNTIME_MODULE: &str = "rake:text";
+
+/// Describes one function of the built-in `Text` library for editor tooling.
+#[derive(Clone, Debug)]
+pub struct TextFunctionDescription {
+    pub name: &'static str,
+    pub signature: &'static str,
+    pub description: &'static str,
+    /// Whether the function reads letter case with the helper costumes, so it
+    /// works only in sprite scripts.
+    pub uses_costumes: bool,
+}
+
+pub fn text_function_descriptions() -> Vec<TextFunctionDescription> {
+    let entry = |name, signature, description, uses_costumes| TextFunctionDescription {
+        name,
+        signature,
+        description,
+        uses_costumes,
+    };
+    vec![
+        entry("equalsExact", "equalsExact(left: text, right: text) -> bool", "Whether two texts are equal, comparing letter case and never comparing as numbers (unlike `==`).", true),
+        entry("isUpper", "isUpper(character: text) -> bool", "Whether the text is one uppercase ASCII letter (A-Z).", true),
+        entry("isLower", "isLower(character: text) -> bool", "Whether the text is one lowercase ASCII letter (a-z).", true),
+        entry("codeAt", "codeAt(value: text, index: int) -> int", "The ASCII code of the character at a 0-based index, or -1 when the index is out of range or the character is not printable ASCII (32-126).", true),
+        entry("fromCode", "fromCode(code: int) -> text", "The character with an ASCII code from 32 to 126, or \"\" for any other code.", false),
+        entry("toUpper", "toUpper(value: text) -> text", "The text with ASCII letters converted to uppercase.", false),
+        entry("toLower", "toLower(value: text) -> text", "The text with ASCII letters converted to lowercase.", false),
+    ]
+}
+
+/// The costume that `Text.isUpper` switches to before it tests a letter.
+const TEXT_BASE_COSTUME: &str = "__rake_text_base";
+
 /// Where library module sources come from. The CLI reads the file system; the
 /// language server answers from open editor buffers first.
 pub trait SourceProvider {
@@ -241,6 +277,7 @@ impl<'a> ModuleLoader<'a> {
             imports: HashMap::new(),
         });
         self.visit(0)?;
+        self.load_text_runtime()?;
 
         let mut parser = Parser::new(Vec::new());
         parser.lenient_imports = self.lenient_imports;
@@ -327,6 +364,35 @@ impl<'a> ModuleLoader<'a> {
             }
         };
         Ok(dependency)
+    }
+
+    /// Load the built-in `Text` library when a module uses `Text.` and no module
+    /// declares its own `Text`. It is parsed first and is visible from every module.
+    fn load_text_runtime(&mut self) -> Result<(), String> {
+        let uses_text = self.modules.iter().any(|module| {
+            module.tokens.windows(2).any(|pair| {
+                pair[0].kind == TokenKind::Identifier && pair[0].text == "Text" && pair[1].text == "."
+            })
+        });
+        let declares_text = self.modules.iter().any(|module| {
+            module.tokens.windows(2).any(|pair| {
+                matches!(pair[0].text.as_str(), "ns" | "class" | "enum" | "as") && pair[1].text == "Text"
+            })
+        });
+        if !uses_text || declares_text {
+            return Ok(());
+        }
+        let id = self.modules.len() as u32;
+        let mut tokens = lex(TEXT_RUNTIME_SOURCE).map_err(|message| module_diagnostic(id, message))?;
+        tag_tokens(&mut tokens, id);
+        self.modules.push(LoadedModule {
+            relative: TEXT_RUNTIME_MODULE.to_string(),
+            path: None,
+            tokens,
+            imports: HashMap::new(),
+        });
+        self.order.insert(0, id);
+        Ok(())
     }
 
     fn display_name(&self, id: u32) -> String {
@@ -427,17 +493,42 @@ fn prune_unused_library_functions(statements: &mut Vec<Stmt>) -> std::collection
             collect_statement_calls(std::slice::from_ref(*function), &mut pending);
         }
     }
-    let removed_symbols = functions
-        .iter()
-        .filter(|(name, _)| !reachable.contains(*name))
-        .filter_map(|(_, function)| match function {
-            Stmt::Function { info: Some(info), .. } => Some(info),
-            _ => None,
-        })
-        .flat_map(|info| [info.return_symbol.as_ref(), info.completed_symbol.as_ref()])
-        .flatten()
-        .map(|symbol| symbol.id.clone())
-        .collect::<std::collections::HashSet<_>>();
+    /// The variables declared anywhere in `statements`, including nested blocks.
+    fn declared_symbols(statements: &[Stmt], output: &mut std::collections::HashSet<String>) {
+        for statement in statements {
+            match statement {
+                Stmt::VarDecl { symbol: Some(symbol), .. } => {
+                    output.insert(symbol.id.clone());
+                }
+                Stmt::If { then_body, else_body, .. } => {
+                    declared_symbols(then_body, output);
+                    declared_symbols(else_body, output);
+                }
+                Stmt::While { body, .. } => declared_symbols(body, output),
+                Stmt::Match { arms, .. } => {
+                    for arm in arms {
+                        if let MatchArmBody::Block(body) = &arm.body {
+                            declared_symbols(body, output);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut removed_symbols = std::collections::HashSet::new();
+    for (name, function) in &functions {
+        if reachable.contains(name) {
+            continue;
+        }
+        let Stmt::Function { info: Some(info), body, .. } = function else {
+            continue;
+        };
+        for symbol in [info.return_symbol.as_ref(), info.completed_symbol.as_ref()].into_iter().flatten() {
+            removed_symbols.insert(symbol.id.clone());
+        }
+        declared_symbols(body, &mut removed_symbols);
+    }
     fn retain(statements: &mut Vec<Stmt>, reachable: &std::collections::HashSet<String>) {
         statements.retain(|statement| match statement {
             Stmt::Function { name, .. } if is_library_function(statement) => reachable.contains(name),

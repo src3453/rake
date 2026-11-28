@@ -17,8 +17,13 @@ impl GeneratedSymbolAllocator {
     }
 
     fn result_symbol(&mut self, symbols: &mut Vec<Symbol>, ty: Type) -> Symbol {
+        self.generated_symbol(symbols, "result", ty)
+    }
+
+    /// A generated variable, or a sprite-local Scratch list when `ty` is an array.
+    fn generated_symbol(&mut self, symbols: &mut Vec<Symbol>, kind: &str, ty: Type) -> Symbol {
         self.next_result += 1;
-        let base = format!("__rake_result_{:04}", self.next_result);
+        let base = format!("__rake_{kind}_{:04}", self.next_result);
         let mut scratch_name = base.clone();
         let mut suffix = 2;
         while self.used_names.contains(&scratch_name) {
@@ -38,11 +43,156 @@ impl GeneratedSymbolAllocator {
             semantic_id: symbol_id,
             argument_id: None,
             storage: StorageClass::Target,
-            initial_value: json!(0),
+            initial_value: if ty.is_array() { json!([]) } else { json!(0) },
         };
         symbols.push(symbol.clone());
         symbol
     }
+}
+
+/// `array.method(arguments...)` as a statement on a resolved array symbol.
+fn array_command(token: &Token, array: &Symbol, method: ArrayMethod, arguments: Vec<Expr>) -> Stmt {
+    Stmt::ArrayCall {
+        token: token.clone(),
+        array: Expr {
+            kind: ExprKind::Name {
+                value: array.source_name.clone(),
+                symbol: Some(array.clone()),
+            },
+            token: token.clone(),
+            ty: Some(array.ty),
+        },
+        method,
+        arguments,
+    }
+}
+
+/// Whether evaluating `expression` reads the variable or array with `symbol_id`.
+fn expression_reads_symbol(expression: &Expr, symbol_id: &str) -> bool {
+    let reads = |expression: &Expr| expression_reads_symbol(expression, symbol_id);
+    match &expression.kind {
+        ExprKind::Name { symbol, .. } => symbol.as_ref().is_some_and(|symbol| symbol.id == symbol_id),
+        ExprKind::Unary { operand, .. } | ExprKind::Convert { operand, .. } => reads(operand),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index {
+            object: left,
+            index: right,
+        } => reads(left) || reads(right),
+        ExprKind::Member { object, .. } => reads(object),
+        ExprKind::ArrayLiteral(items) => items.iter().any(reads),
+        ExprKind::ArrayCall { array, arguments, .. } => reads(array) || arguments.iter().any(reads),
+        ExprKind::Call { receiver, arguments, .. } => {
+            receiver.as_deref().is_some_and(reads) || arguments.iter().any(reads)
+        }
+        ExprKind::ObjectInit { arguments, .. } => arguments.iter().any(reads),
+        // Lowering replaces calls and matches with generated variables before this check.
+        ExprKind::Match { .. } => true,
+        ExprKind::Number(_)
+        | ExprKind::Boolean(_)
+        | ExprKind::Text(_)
+        | ExprKind::ScratchListInit
+        | ExprKind::EnumValue { .. } => false,
+    }
+}
+
+/// The Scratch list contents of a module-scope `const` array whose items are all
+/// literals. Such arrays are written into the project and need no runtime setup.
+fn prefilled_array_items(symbol: &Symbol, initializer: &Expr) -> Option<Value> {
+    if symbol.mutable || symbol.storage != StorageClass::Project || !symbol.ty.is_array() {
+        return None;
+    }
+    let ExprKind::ArrayLiteral(items) = &initializer.kind else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|item| match &item.kind {
+            ExprKind::Boolean(value) => Some(json!(value)),
+            ExprKind::EnumValue { value, .. } => Some(json!(value)),
+            ExprKind::Unary { operator, operand } if operator == "-" => match &operand.kind {
+                ExprKind::Number(value) => value
+                    .parse::<i64>()
+                    .map(|number| json!(-number))
+                    .ok()
+                    .or_else(|| constant_field_value(item).map(|(_, value)| value)),
+                _ => None,
+            },
+            _ => constant_field_value(item).map(|(_, value)| value),
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(Value::Array)
+}
+
+/// Lower `var items: Array<T> = value` and `items = value` into clear, push,
+/// and copy steps. Arrays have value semantics: assignment copies the items.
+fn lower_array_assignment(
+    statement: &mut Stmt,
+    symbols: &mut Vec<Symbol>,
+    allocator: &mut GeneratedSymbolAllocator,
+) -> Result<Option<Vec<Stmt>>, String> {
+    let declaration = matches!(statement, Stmt::VarDecl { .. });
+    let (token, target, value) = match statement {
+        Stmt::VarDecl {
+            token,
+            symbol: Some(symbol),
+            initializer,
+            ..
+        }
+        | Stmt::Assign {
+            token,
+            symbol: Some(symbol),
+            value: initializer,
+            ..
+        } if symbol.ty.is_array() => (token.clone(), symbol.clone(), initializer),
+        _ => return Ok(None),
+    };
+    if declaration && prefilled_array_items(&target, value).is_some() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut output = Vec::new();
+    match &mut value.kind {
+        ExprKind::ArrayLiteral(items) => {
+            for item in items.iter_mut() {
+                lower_expression(item, &mut output, symbols, allocator)?;
+            }
+            // `items = [items[1], items[0]]` must read the old items before clearing them.
+            let reads_target = items.iter().any(|item| expression_reads_symbol(item, &target.id));
+            let destination = if reads_target {
+                allocator.generated_symbol(symbols, "array", target.ty)
+            } else {
+                target.clone()
+            };
+            output.push(array_command(&token, &destination, ArrayMethod::Clear, Vec::new()));
+            for item in items.iter() {
+                output.push(array_command(&token, &destination, ArrayMethod::Push, vec![item.clone()]));
+            }
+            if reads_target {
+                let counter = allocator.generated_symbol(symbols, "index", Type::Int);
+                output.push(Stmt::ArrayCopy {
+                    token,
+                    source: destination,
+                    target,
+                    counter,
+                });
+            }
+        }
+        ExprKind::Name {
+            symbol: Some(source),
+            ..
+        } => {
+            if source.id != target.id {
+                let counter = allocator.generated_symbol(symbols, "index", Type::Int);
+                output.push(Stmt::ArrayCopy {
+                    token,
+                    source: source.clone(),
+                    target,
+                    counter,
+                });
+            }
+        }
+        _ => return Err("internal error: unsupported array value".to_string()),
+    }
+    Ok(Some(output))
 }
 
 fn lower_function_calls(
@@ -61,8 +211,22 @@ fn lower_statement_list(
     let source_statements = std::mem::take(statements);
     let mut lowered = Vec::new();
     for mut statement in source_statements {
+        if let Some(replacement) = lower_array_assignment(&mut statement, symbols, allocator)? {
+            lowered.extend(replacement);
+            continue;
+        }
         let mut before = Vec::new();
         match &mut statement {
+            Stmt::IndexAssign { index, value, .. } => {
+                lower_expression(index, &mut before, symbols, allocator)?;
+                lower_expression(value, &mut before, symbols, allocator)?;
+            }
+            Stmt::ArrayCall { arguments, .. } => {
+                for argument in arguments {
+                    lower_expression(argument, &mut before, symbols, allocator)?;
+                }
+            }
+            Stmt::ArrayCopy { .. } => {}
             Stmt::Use { .. } | Stmt::Class { .. } | Stmt::Enum { .. } | Stmt::Send { .. } => {}
             Stmt::Namespace { body, .. } => {
                 lower_statement_list(body, symbols, allocator)?;
@@ -143,7 +307,9 @@ fn lower_expression(
             lower_expression(left, before, symbols, allocator)?;
             lower_expression(right, before, symbols, allocator)?;
         }
-        ExprKind::ObjectInit { arguments, .. } => {
+        ExprKind::ObjectInit { arguments, .. }
+        | ExprKind::ArrayLiteral(arguments)
+        | ExprKind::ArrayCall { arguments, .. } => {
             for argument in arguments {
                 lower_expression(argument, before, symbols, allocator)?;
             }

@@ -839,6 +839,8 @@ impl VariableTable {
 #[derive(Default)]
 struct TargetBuild {
     variables: VariableTable,
+    /// Sprite-local lists for local Rake arrays.
+    lists: VariableTable,
     blocks: Map<String, Value>,
     procedures: HashMap<String, PathBuf>,
     /// Library custom blocks already emitted on this target: proccode -> module.
@@ -947,6 +949,12 @@ pub fn compile_scene_for_runtime(scene_path: &Path, runtime_override: Option<Run
                 file: error.file.unwrap_or_else(|| script_path.clone()),
                 message: error.message,
             })?;
+            if is_stage && uses_text_costumes(&unit.blocks) {
+                return Err(SceneError {
+                    file: script_path.clone(),
+                    message: "1:1: Text.isUpper, Text.isLower, Text.codeAt, and Text.equalsExact read letter case by switching costumes, which a Stage script cannot do without triggering backdrop events; call them from a sprite script".to_string(),
+                });
+            }
             let duplicate_definitions = duplicate_library_definitions(&unit, &mut build.library_procedures);
             let shared_blocks = blocks_in_scripts(&unit.blocks, &duplicate_definitions);
             block_count += unit.block_count - shared_blocks.len();
@@ -965,6 +973,10 @@ pub fn compile_scene_for_runtime(scene_path: &Path, runtime_override: Option<Run
             let local_table = if is_stage { &mut stage_variables } else { &mut build.variables };
             for (id, entry) in &unit.target_variables {
                 local_table.merge(id, entry, &prefix, &mut ids, &mut renamed);
+            }
+            let local_lists = if is_stage { &mut stage_lists } else { &mut build.lists };
+            for (id, entry) in &unit.target_lists {
+                local_lists.merge(id, entry, &prefix, &mut ids, &mut renamed);
             }
             for (id, name) in &unit.broadcasts {
                 let name = name.as_str().unwrap_or_default().to_string();
@@ -1016,34 +1028,41 @@ pub fn compile_scene_for_runtime(scene_path: &Path, runtime_override: Option<Run
 
     for (sprite, build) in scene.sprites.iter().zip(builds.iter_mut().skip(1)) {
         let mut renamed: HashMap<String, String> = HashMap::new();
-        for (name, id) in &build.variables.by_name {
-            if !stage_variables.by_name.contains_key(name) {
-                continue;
+        for (local, stage, kind) in [
+            (&mut build.variables, &stage_variables, "variable"),
+            (&mut build.lists, &stage_lists, "array"),
+        ] {
+            let mut renamed_here = HashMap::new();
+            for (name, id) in &local.by_name {
+                if !stage.by_name.contains_key(name) {
+                    continue;
+                }
+                if !name.starts_with("__rake_") {
+                    return Err(SceneError {
+                        file: scene_path.to_path_buf(),
+                        message: sprite.span.diagnostic(format!(
+                            "sprite {:?} has a local {kind} {name:?} that has the same name as a Stage {kind}",
+                            sprite.name
+                        )),
+                    });
+                }
+                // Compiler temporaries on a sprite must not shadow the Stage's temporaries.
+                let mut suffix = 2;
+                let mut unique = format!("{name}_{}", sprite.name);
+                while stage.by_name.contains_key(&unique) || local.by_name.contains_key(&unique) {
+                    unique = format!("{name}_{}_{suffix}", sprite.name);
+                    suffix += 1;
+                }
+                renamed_here.insert(id.clone(), unique);
             }
-            if !name.starts_with("__rake_") {
-                return Err(SceneError {
-                    file: scene_path.to_path_buf(),
-                    message: sprite.span.diagnostic(format!(
-                        "sprite {:?} has a local variable {name:?} that has the same name as a Stage variable",
-                        sprite.name
-                    )),
-                });
-            }
-            // Compiler temporaries on a sprite must not shadow the Stage's temporaries.
-            let mut suffix = 2;
-            let mut unique = format!("{name}_{}", sprite.name);
-            while stage_variables.by_name.contains_key(&unique) || build.variables.by_name.contains_key(&unique) {
-                unique = format!("{name}_{}_{suffix}", sprite.name);
-                suffix += 1;
-            }
-            renamed.insert(id.clone(), unique);
-        }
-        if !renamed.is_empty() {
-            for (id, name) in &renamed {
-                if let Some(entry) = build.variables.entries.get_mut(id) {
+            for (id, name) in &renamed_here {
+                if let Some(entry) = local.entries.get_mut(id) {
                     entry[0] = json!(name);
                 }
             }
+            renamed.extend(renamed_here);
+        }
+        if !renamed.is_empty() {
             for block in build.blocks.values_mut() {
                 rename_variable_references(block, &renamed);
             }
@@ -1098,13 +1117,22 @@ pub fn compile_scene_for_runtime(scene_path: &Path, runtime_override: Option<Run
             store.add(DEFAULT_SPRITE_SVG.to_vec(), "svg");
             costumes.push(default_sprite_costume());
         }
+        if uses_text_costumes(&build.blocks) {
+            check_text_costume_names(&costumes).map_err(|message| SceneError {
+                file: scene_path.to_path_buf(),
+                message: sprite.span.diagnostic(format!("sprite {:?}: {message}", sprite.name)),
+            })?;
+            let (helpers, (_, bytes)) = text_helper_costumes(&costumes);
+            store.add(bytes, "svg");
+            costumes.extend(helpers);
+        }
         let mut sounds = Vec::new();
         for sound in &sprite.sounds {
             let bytes = read_scene_file(&base, &sound.path, sound.span, scene_path)?;
             sounds.push(sound_json(&mut store, sound, bytes));
         }
         targets.push(json!({
-            "isStage": false, "name": sprite.name, "variables": build.variables.entries, "lists": {}, "broadcasts": {},
+            "isStage": false, "name": sprite.name, "variables": build.variables.entries, "lists": build.lists.entries, "broadcasts": {},
             "blocks": build.blocks, "comments": {}, "currentCostume": sprite.current_costume, "costumes": costumes,
             "sounds": sounds, "volume": scene_number(sprite.volume), "layerOrder": layer_of[index], "visible": sprite.visible,
             "x": scene_number(sprite.x), "y": scene_number(sprite.y), "size": scene_number(sprite.size),

@@ -251,6 +251,12 @@ fn completion_items(document: Option<&Document>, params: &Value) -> Vec<Value> {
     }
 
     if let Some(receiver) = qualified_receiver_at(&tokens, position, &prefix) {
+        if is_array_variable(&tokens, &occurrences, &receiver) {
+            return array_method_completion_items(&prefix);
+        }
+        if is_builtin_text_namespace(&tokens, &receiver) {
+            return text_function_completion_items(&prefix);
+        }
         if occurrences
             .iter()
             .any(|occurrence| occurrence.name == receiver && occurrence.scratch_list)
@@ -350,6 +356,7 @@ fn completion_items(document: Option<&Document>, params: &Value) -> Vec<Value> {
             ("float", 7, "Floating-point type"),
             ("bool", 7, "Boolean type"),
             ("text", 7, "Text type"),
+            ("Array", 7, "Rake array type Array<T>, stored in a Scratch list"),
             ("Scratch.Generics.Value", 7, "Scratch scalar value type"),
             ("Scratch.Generics.List", 7, "Scratch list handle type"),
         ]
@@ -359,6 +366,7 @@ fn completion_items(document: Option<&Document>, params: &Value) -> Vec<Value> {
         &[
             ("var", 14, "Mutable variable declaration"),
             ("const", 14, "Constant declaration"),
+            ("Text", 9, "Built-in exact text functions (case-sensitive comparison, ASCII codes)"),
             ("class", 14, "Class declaration"),
             ("enum", 14, "Compile-time enumeration declaration"),
             ("macro", 14, "Token substitution macro declaration"),

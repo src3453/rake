@@ -30,6 +30,7 @@
         {"name": "keyword.control.namespace.rake", "match": "\\b(ns|use|as)\\b"},
         {"name": "keyword.operator.wildcard.rake", "match": "(?<=\\buse\\s)\\*|(?<=\\.)\\*"},
         {"name": "support.namespace.rake", "match": "\\bScratch(?:\\.[A-Z][A-Za-z0-9_]*)*"},
+        {"name": "support.namespace.rake", "match": "\\bText(?=\\.(?:equalsExact|isUpper|isLower|codeAt|fromCode|toUpper|toLower)\\b)"},
         {"name": "entity.name.namespace.rake", "match": "(?<=\\bns\\s)[A-Za-z_][A-Za-z0-9_]*"}
       ]
     },
@@ -91,7 +92,8 @@
     },
     "types": {
       "patterns": [
-        {"name": "storage.type.rake", "match": "\\b(int|float|bool|text)\\b"}
+        {"name": "storage.type.rake", "match": "\\b(int|float|bool|text)\\b"},
+        {"name": "storage.type.rake", "match": "\\bArray(?=\\s*<)"}
       ]
     },
     "booleans": {

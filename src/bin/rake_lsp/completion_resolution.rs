@@ -452,6 +452,60 @@ fn scratch_list_method_name_at(
     }
 }
 
+/// Whether `Text.` names the built-in text library (the file declares no `Text` of its own).
+fn is_builtin_text_namespace(tokens: &[SourceToken], receiver: &str) -> bool {
+    receiver == "Text"
+        && !tokens.windows(2).any(|pair| {
+            matches!(pair[0].text.as_str(), "ns" | "class" | "enum" | "as") && pair[1].text == "Text"
+        })
+}
+
+/// The built-in `Text` function named by `Text.member` at `index`.
+fn text_function_at(tokens: &[SourceToken], index: usize) -> Option<rake::TextFunctionDescription> {
+    let name = qualified_identifier_name(tokens, index)?;
+    let (receiver, member) = name.rsplit_once('.')?;
+    if !is_builtin_text_namespace(tokens, receiver) {
+        return None;
+    }
+    text_function_descriptions().into_iter().find(|function| function.name == member)
+}
+
+/// Whether `name` is a Rake array variable, from analysis or, when the document
+/// does not type check, from a `var name: Array<...>` declaration.
+fn is_array_variable(tokens: &[SourceToken], occurrences: &[SymbolOccurrence], name: &str) -> bool {
+    occurrences
+        .iter()
+        .any(|occurrence| occurrence.name == name && occurrence.ty.starts_with("Array<"))
+        || tokens.windows(4).any(|window| {
+            matches!(window[0].text.as_str(), "var" | "const")
+                && window[1].text == name
+                && window[2].text == ":"
+                && window[3].text == "Array"
+        })
+}
+
+/// The array method named by `receiver.method` at `index`, when the receiver is an array.
+fn array_method_at(
+    tokens: &[SourceToken],
+    index: usize,
+    occurrences: &[SymbolOccurrence],
+) -> Option<(String, rake::ArrayMethodDescription)> {
+    let name = qualified_identifier_name(tokens, index)?;
+    let (receiver, member) = name.rsplit_once('.')?;
+    if !is_array_variable(tokens, occurrences, receiver) {
+        return None;
+    }
+    let array_type = occurrences
+        .iter()
+        .find(|occurrence| occurrence.name == receiver && occurrence.ty.starts_with("Array<"))
+        .map(|occurrence| occurrence.ty.clone())
+        .unwrap_or_else(|| "Array<T>".to_string());
+    array_method_descriptions()
+        .into_iter()
+        .find(|method| method.name == member)
+        .map(|method| (array_type, method))
+}
+
 fn scratch_list_constructor_at(tokens: &[SourceToken], index: usize) -> bool {
     let Some(name) = qualified_identifier_name(tokens, index) else {
         return false;

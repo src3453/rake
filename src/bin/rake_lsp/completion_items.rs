@@ -41,6 +41,69 @@ fn builtin_completion_item(
     })
 }
 
+fn text_function_completion_items(prefix: &str) -> Vec<Value> {
+    text_function_descriptions()
+        .into_iter()
+        .filter(|function| function.name.starts_with(prefix))
+        .map(|function| {
+            let parameters = function
+                .signature
+                .split_once('(')
+                .and_then(|(_, tail)| tail.split_once(')').map(|(parameters, _)| parameters))
+                .unwrap_or("");
+            let arguments = parameters
+                .split(", ")
+                .enumerate()
+                .map(|(index, parameter)| {
+                    let name = parameter.split_once(':').map(|(name, _)| name).unwrap_or(parameter);
+                    format!("${{{}:{name}}}", index + 1)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            json!({
+                "label": function.name,
+                "kind": 3,
+                "detail": format!("Text.{} — {}", function.signature, function.description),
+                "insertText": format!("{}({arguments})", function.name),
+                "insertTextFormat": 2,
+                "sortText": format!("0-{}", function.name)
+            })
+        })
+        .collect()
+}
+
+fn array_method_completion_items(prefix: &str) -> Vec<Value> {
+    array_method_descriptions()
+        .into_iter()
+        .filter(|method| method.name.starts_with(prefix))
+        .map(|method| {
+            let parameters = method
+                .signature
+                .split_once('(')
+                .and_then(|(_, tail)| tail.split_once(')').map(|(parameters, _)| parameters))
+                .unwrap_or("");
+            let arguments = parameters
+                .split(", ")
+                .filter(|parameter| !parameter.is_empty())
+                .enumerate()
+                .map(|(index, parameter)| {
+                    let name = parameter.split_once(':').map(|(name, _)| name).unwrap_or(parameter);
+                    format!("${{{}:{name}}}", index + 1)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            json!({
+                "label": method.name,
+                "kind": 2,
+                "detail": format!("{} — {}", method.signature, method.description),
+                "insertText": format!("{}({arguments})", method.name),
+                "insertTextFormat": 2,
+                "sortText": format!("0-{}", method.name)
+            })
+        })
+        .collect()
+}
+
 fn scratch_list_method_completion_items(
     descriptions: &[rake::BuiltinBlockDescription],
     prefix: &str,

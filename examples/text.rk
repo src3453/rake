@@ -1,0 +1,36 @@
+// Exact text operations from the built-in `Text` library (no import needed).
+// Scratch's `==` ignores letter case and compares numeric-looking text as numbers;
+// `Text.equalsExact` does neither. Functions that read letter case add the helper
+// costumes `__rake_text_base` and `A`-`Z` to this sprite.
+use Scratch.Events.*
+
+// Shift ASCII letters by `shift` places, keeping their case.
+fn caesar(message: text, shift: int) -> text {
+    var result: text = ""
+    var i: int = 0
+    while i < Scratch.Operators.length(message) {
+        const code: int = Text.codeAt(message, i)
+        var shifted: text = message[i]
+        if code >= 65 && code <= 90 {
+            shifted = Text.fromCode((code - 65 + shift) % 26 + 65)
+        }
+        if code >= 97 && code <= 122 {
+            shifted = Text.fromCode((code - 97 + shift) % 26 + 97)
+        }
+        result = result + shifted
+        i++
+    }
+    return result
+}
+
+event greenFlag {
+    const password: text = "Rake"
+    var report: text = ""
+    if "rake" == password {
+        report = "== ignores case; "
+    }
+    if !Text.equalsExact("rake", password) {
+        report = report + "equalsExact does not; "
+    }
+    Scratch.Looks.say(report + caesar("Hello, Rake!", 3) + " " + Text.toUpper("shout"))
+}

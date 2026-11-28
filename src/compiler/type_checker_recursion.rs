@@ -35,6 +35,16 @@ fn collect_expression_calls(expression: &Expr, calls: &mut Vec<String>) {
             collect_expression_calls(operand, calls)
         }
         ExprKind::Member { object, .. } => collect_expression_calls(object, calls),
+        ExprKind::ArrayLiteral(items) => {
+            for item in items {
+                collect_expression_calls(item, calls);
+            }
+        }
+        ExprKind::ArrayCall { arguments, .. } => {
+            for argument in arguments {
+                collect_expression_calls(argument, calls);
+            }
+        }
         ExprKind::Binary { left, right, .. }
         | ExprKind::Index {
             object: left,
@@ -88,6 +98,16 @@ fn collect_statement_calls(statements: &[Stmt], calls: &mut Vec<String>) {
             Stmt::Assign { value, .. } | Stmt::MemberAssign { value, .. } => {
                 collect_expression_calls(value, calls)
             }
+            Stmt::IndexAssign { index, value, .. } => {
+                collect_expression_calls(index, calls);
+                collect_expression_calls(value, calls);
+            }
+            Stmt::ArrayCall { arguments, .. } => {
+                for argument in arguments {
+                    collect_expression_calls(argument, calls);
+                }
+            }
+            Stmt::ArrayCopy { .. } => {}
             Stmt::If {
                 condition,
                 then_body,

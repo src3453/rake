@@ -85,6 +85,8 @@ struct CompiledUnit {
     stage_variables: Map<String, Value>,
     stage_lists: Map<String, Value>,
     target_variables: Map<String, Value>,
+    /// Lists that store the target's local Rake arrays.
+    target_lists: Map<String, Value>,
     block_count: usize,
     ir: Option<String>,
     /// Custom blocks that came from library modules.
@@ -182,9 +184,17 @@ fn compile_statements(
     let mut stage_variables = Map::new();
     let mut stage_lists = Map::new();
     let mut target_variables = Map::new();
+    let mut target_lists = Map::new();
     for symbol in &symbols {
         let entry = json!([symbol.scratch_name, symbol.initial_value.clone()]);
         match symbol.storage {
+            // Each Rake array is stored in its own Scratch list.
+            StorageClass::Project if symbol.ty.is_array() => {
+                stage_lists.insert(symbol.id.clone(), entry);
+            }
+            StorageClass::Target if symbol.ty.is_array() => {
+                target_lists.insert(symbol.id.clone(), entry);
+            }
             StorageClass::Project => {
                 stage_variables.insert(symbol.id.clone(), entry);
             }
@@ -203,6 +213,7 @@ fn compile_statements(
         stage_variables,
         stage_lists,
         target_variables,
+        target_lists,
         block_count,
         ir,
         library_procedures: library_procedure_list,
@@ -214,6 +225,47 @@ const DEFAULT_SPRITE_SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" wi
 // These IDs are the MD5 hashes of the exact built-in SVG bytes above.
 const DEFAULT_BACKDROP_ID: &str = "ff3f2e0196df3c7d286c4c13e441b003";
 const DEFAULT_SPRITE_ID: &str = "c5091827e2b0bff8cb6133200ffa1fee";
+
+/// The image of the helper costumes that `Text.isUpper` switches between. They are
+/// shown only inside warp custom blocks, so they are never drawn.
+const TEXT_HELPER_SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\" height=\"2\" viewBox=\"0 0 2 2\"><rect width=\"2\" height=\"2\" fill=\"none\"/></svg>";
+
+/// Whether a target's blocks switch to the `Text` helper costumes.
+fn uses_text_costumes(blocks: &Map<String, Value>) -> bool {
+    blocks.values().any(|block| {
+        block["opcode"] == "looks_costume" && block["fields"]["COSTUME"][0] == TEXT_BASE_COSTUME
+    })
+}
+
+/// Check a sprite's own costume names before the `Text` helper costumes are added.
+/// A costume named with one lowercase letter would make `Text.isUpper` match it.
+fn check_text_costume_names(costumes: &[Value]) -> Result<(), String> {
+    for costume in costumes {
+        let name = costume["name"].as_str().unwrap_or_default();
+        if name.len() == 1 && name.chars().all(|character| character.is_ascii_lowercase()) {
+            return Err(format!(
+                "the costume {name:?} conflicts with the helper costumes that Text.isUpper, Text.isLower, Text.codeAt, and Text.equalsExact use to read letter case; rename the costume"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The helper costumes `__rake_text_base` and `A`-`Z` that are not already among
+/// `costumes`, and the image asset they share.
+fn text_helper_costumes(costumes: &[Value]) -> (Vec<Value>, (String, Vec<u8>)) {
+    let asset_id = md5_hex(TEXT_HELPER_SVG);
+    let names = std::iter::once(TEXT_BASE_COSTUME.to_string())
+        .chain(('A'..='Z').map(|letter| letter.to_string()))
+        .filter(|name| !costumes.iter().any(|costume| costume["name"] == name.as_str()));
+    let helpers = names
+        .map(|name| {
+            json!({"assetId": asset_id, "name": name, "dataFormat": "svg", "md5ext": format!("{asset_id}.svg"),
+                "bitmapResolution": 1, "rotationCenterX": 1, "rotationCenterY": 1})
+        })
+        .collect();
+    (helpers, (format!("{asset_id}.svg"), TEXT_HELPER_SVG.to_vec()))
+}
 
 fn default_backdrop_costume() -> Value {
     json!({"assetId": DEFAULT_BACKDROP_ID, "name": "backdrop1", "dataFormat": "svg", "md5ext": format!("{DEFAULT_BACKDROP_ID}.svg"), "bitmapResolution": 1, "rotationCenterX": 240, "rotationCenterY": 180})
@@ -325,15 +377,21 @@ fn single_target_project(unit: CompiledUnit) -> ProjectOutput {
         0,
         Vec::new(),
     );
-    let sprite = json!({
-        "isStage": false, "name": "Sprite1", "variables": unit.target_variables, "lists": {}, "broadcasts": {}, "blocks": unit.blocks, "comments": {},
-        "currentCostume": 0, "costumes": [default_sprite_costume()], "sounds": [], "volume": 100, "layerOrder": 1,
-        "visible": true, "x": 0, "y": 0, "size": 100, "direction": 90, "draggable": false, "rotationStyle": "all around"
-    });
-    let project = project_document(vec![stage, sprite]);
-    let assets = vec![
+    let mut costumes = vec![default_sprite_costume()];
+    let mut assets = vec![
         (format!("{DEFAULT_BACKDROP_ID}.svg"), DEFAULT_BACKDROP_SVG.to_vec()),
         (format!("{DEFAULT_SPRITE_ID}.svg"), DEFAULT_SPRITE_SVG.to_vec()),
     ];
+    if uses_text_costumes(&unit.blocks) {
+        let (helpers, asset) = text_helper_costumes(&costumes);
+        costumes.extend(helpers);
+        assets.push(asset);
+    }
+    let sprite = json!({
+        "isStage": false, "name": "Sprite1", "variables": unit.target_variables, "lists": unit.target_lists, "broadcasts": {}, "blocks": unit.blocks, "comments": {},
+        "currentCostume": 0, "costumes": costumes, "sounds": [], "volume": 100, "layerOrder": 1,
+        "visible": true, "x": 0, "y": 0, "size": 100, "direction": 90, "draggable": false, "rotationStyle": "all around"
+    });
+    let project = project_document(vec![stage, sprite]);
     (project, assets, unit.block_count, unit.ir)
 }

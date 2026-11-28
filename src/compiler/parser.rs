@@ -102,6 +102,14 @@ enum ExprKind {
         target: Type,
         operand: Box<Expr>,
     },
+    /// `[a, b, c]`: the items of a Rake array.
+    ArrayLiteral(Vec<Expr>),
+    /// A value-returning array method such as `items.length()`, resolved by the type checker.
+    ArrayCall {
+        array: Box<Expr>,
+        method: ArrayMethod,
+        arguments: Vec<Expr>,
+    },
 }
 
 /// The scalar type a conversion function name such as `int` or `text` converts to.
@@ -252,6 +260,30 @@ enum Stmt {
         scrutinee: Expr,
         arms: Vec<MatchArm>,
     },
+    /// `array[index] = value`, or a compound assignment to an array item.
+    IndexAssign {
+        token: Token,
+        array: Expr,
+        index: Expr,
+        operator: String,
+        value: Expr,
+    },
+    /// A statement array method such as `items.push(value)`, resolved by the type checker.
+    /// Lowering also uses it for the clear and push steps of array assignments.
+    ArrayCall {
+        token: Token,
+        array: Expr,
+        method: ArrayMethod,
+        arguments: Vec<Expr>,
+    },
+    /// Replace the items of `target` with a copy of `source`. Created by lowering;
+    /// `counter` is the generated loop index.
+    ArrayCopy {
+        token: Token,
+        source: Symbol,
+        target: Symbol,
+        counter: Symbol,
+    },
 }
 
 /// A token that locates a statement in diagnostics.
@@ -263,6 +295,9 @@ fn statement_token(statement: &Stmt) -> Token {
         | Stmt::VarDecl { token, .. }
         | Stmt::Assign { token, .. }
         | Stmt::MemberAssign { token, .. }
+        | Stmt::IndexAssign { token, .. }
+        | Stmt::ArrayCall { token, .. }
+        | Stmt::ArrayCopy { token, .. }
         | Stmt::While { token, .. } => token.clone(),
         Stmt::Namespace { name_token, .. }
         | Stmt::Enum { name_token, .. }
@@ -419,13 +454,15 @@ pub(crate) fn expand_macros(tokens: Vec<Token>) -> Result<Vec<Token>, String> {
                     let mut brackets = 0;
                     while i < input.len() {
                         let t = &input[i];
-                        if t.text == ")" && parens == 0 && braces == 0 && brackets == 0 {
+                        // String literals such as ")" or "," are arguments, not delimiters.
+                        let symbol = if t.kind == TokenKind::String { "" } else { t.text.as_str() };
+                        if symbol == ")" && parens == 0 && braces == 0 && brackets == 0 {
                             break;
                         }
-                        if t.text == "," && parens == 0 && braces == 0 && brackets == 0 {
+                        if symbol == "," && parens == 0 && braces == 0 && brackets == 0 {
                             args.push(Vec::new());
                         } else {
-                            match t.text.as_str() {
+                            match symbol {
                                 "(" => parens += 1,
                                 ")" => parens -= 1,
                                 "{" => braces += 1,
@@ -532,12 +569,18 @@ impl Parser {
                         | Stmt::Class { .. }
                         | Stmt::Enum { .. }
                         | Stmt::Function { .. }
+                        // Literal const arrays are written into the project and run no code.
+                        | Stmt::VarDecl {
+                            mutable: false,
+                            initializer: Expr { kind: ExprKind::ArrayLiteral(_), .. },
+                            ..
+                        }
                 );
                 if !allowed {
                     let token = statement_token(statement);
                     return Err(diagnostic(
                         &token,
-                        "library modules may contain only use, namespace, class, enum, and function declarations",
+                        "library modules may contain only use, namespace, class, enum, and function declarations, and const arrays of literal values",
                     ));
                 }
             }
@@ -562,8 +605,10 @@ impl Parser {
     fn current(&self) -> &Token {
         &self.tokens[self.index]
     }
+    /// Whether the current token is the keyword or symbol `text`. A string literal
+    /// such as `")"` never matches, even though its token text is the same.
     fn at(&self, text: &str) -> bool {
-        self.current().text == text
+        self.current().kind != TokenKind::String && self.current().text == text
     }
     fn take(&mut self) -> Token {
         let token = self.current().clone();
@@ -588,6 +633,19 @@ impl Parser {
         Ok(self.take())
     }
     fn type_annotation(&mut self) -> Result<Type, String> {
+        if self.at("Array") && self.tokens.get(self.index + 1).is_some_and(|token| token.text == "<") {
+            self.take();
+            self.take();
+            let element_token = self.current().clone();
+            let element = self.type_annotation()?;
+            self.expect(">")?;
+            return ArrayElement::from_type(element).map(Type::Array).ok_or_else(|| {
+                diagnostic(
+                    &element_token,
+                    "array elements must be int, float, bool, text, an enum, or Scratch.Generics.Value",
+                )
+            });
+        }
         let token = self.expect_identifier()?;
         let mut path = token.text.clone();
         while self.at(".") {
@@ -1264,10 +1322,26 @@ impl Parser {
             return self.call_statement();
         }
         if self.current().kind == TokenKind::Identifier && self.tokens[self.index + 1].text == "[" {
-            return Err(diagnostic(
-                &self.tokens[self.index + 1],
-                "text characters cannot be assigned; build a new text value instead",
-            ));
+            let target = self.expression(1)?;
+            if !(self.current().kind == TokenKind::Symbol && is_assignment_operator(&self.current().text)) {
+                return Err(diagnostic(
+                    self.current(),
+                    "expected an assignment to the indexed item, such as items[0] = value",
+                ));
+            }
+            let ExprKind::Index { object, index } = target.kind else {
+                return Err(diagnostic(&target.token, "expected an indexed item to assign"));
+            };
+            let operator_token = self.take();
+            let operator = operator_token.text.clone();
+            let value = self.assignment_value(&operator_token)?;
+            return Ok(Stmt::IndexAssign {
+                token: object.token.clone(),
+                array: *object,
+                index: *index,
+                operator,
+                value,
+            });
         }
         Err(diagnostic(
             self.current(),
@@ -1490,6 +1564,26 @@ impl Parser {
             let expr = self.expression(1)?;
             self.expect(")")?;
             return self.postfix(expr);
+        }
+        if token.kind == TokenKind::Symbol && token.text == "[" {
+            self.take();
+            let mut items = Vec::new();
+            while !self.at("]") {
+                if self.current().kind == TokenKind::Eof {
+                    return Err(diagnostic(self.current(), "expected ']' to close the array literal"));
+                }
+                items.push(self.expression(1)?);
+                if !self.at(",") {
+                    break;
+                }
+                self.take();
+            }
+            self.expect("]")?;
+            return Ok(Expr {
+                kind: ExprKind::ArrayLiteral(items),
+                token,
+                ty: None,
+            });
         }
         match token.kind {
             TokenKind::Number => {

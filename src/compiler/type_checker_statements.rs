@@ -248,7 +248,38 @@ impl TypeChecker {
         ))
     }
 
+    /// Rewrite `items.push(value)` and other array commands into `Stmt::ArrayCall`.
+    fn array_statement_call(&mut self, statement: &Stmt) -> Result<Option<Stmt>, String> {
+        let Stmt::Call {
+            token,
+            name,
+            receiver: Some(receiver),
+            arguments,
+            ..
+        } = statement
+        else {
+            return Ok(None);
+        };
+        if self.array_receiver(receiver).is_none() {
+            return Ok(None);
+        }
+        let method_name = name.rsplit('.').next().unwrap_or(name).to_string();
+        let mut array = (**receiver).clone();
+        let mut arguments = arguments.clone();
+        let method = self.check_array_method(&mut array, &method_name, &mut arguments, token, true)?;
+        Ok(Some(Stmt::ArrayCall {
+            token: token.clone(),
+            array,
+            method,
+            arguments,
+        }))
+    }
+
     fn check_statement(&mut self, statement: &mut Stmt) -> Result<(), String> {
+        if let Some(array_call) = self.array_statement_call(statement)? {
+            *statement = array_call;
+            return Ok(());
+        }
         match statement {
             Stmt::Use { .. } | Stmt::Namespace { .. } | Stmt::Enum { .. } => Ok(()),
             Stmt::Class { .. } => Ok(()),
@@ -394,7 +425,7 @@ impl TypeChecker {
                         format!("{name:?} is already declared in this scope"),
                     ));
                 }
-                let initializer_type = self.check_expr(initializer)?;
+                let initializer_type = self.check_expr_expecting(initializer, *annotation)?;
                 if initializer_type == Type::ScratchList {
                     if !matches!(&initializer.kind, ExprKind::ScratchListInit) {
                         return Err(diagnostic(
@@ -638,8 +669,17 @@ impl TypeChecker {
                     } else {
                         StorageClass::Target
                     },
-                    initial_value: json!(0),
+                    initial_value: if declared_type.is_array() { json!([]) } else { json!(0) },
                 };
+                let mut value = value;
+                if let Some(items) = prefilled_array_items(&value, initializer) {
+                    value.initial_value = items;
+                } else if token.file != 0 && value.storage == StorageClass::Project {
+                    return Err(diagnostic(
+                        &initializer.token,
+                        "a library const array may contain only literal values",
+                    ));
+                }
                 self.scopes
                     .last_mut()
                     .unwrap()
@@ -674,7 +714,13 @@ impl TypeChecker {
                         format!("cannot assign to const {name:?}"),
                     ));
                 }
-                let mut value_type = self.check_expr(value)?;
+                if resolved.ty.is_array() && operator != "=" {
+                    return Err(diagnostic(
+                        token,
+                        format!("arrays support only `=` assignment, not {operator:?}"),
+                    ));
+                }
+                let mut value_type = self.check_expr_expecting(value, Some(resolved.ty))?;
                 if let Some(binary) = compound_assignment_operator(operator) {
                     value_type = Self::binary_result_type(binary, resolved.ty, value_type)
                         .map_err(|message| diagnostic(token, format!("{operator}: {message}")))?;
@@ -787,6 +833,50 @@ impl TypeChecker {
                 self.check_match(scrutinee, arms, false)?;
                 Ok(())
             }
+            Stmt::IndexAssign {
+                token,
+                array,
+                index,
+                operator,
+                value,
+            } => {
+                let array_type = self.check_expr(array)?;
+                let Type::Array(element) = array_type else {
+                    if matches!(array_type, Type::Text | Type::ScratchValue) {
+                        return Err(diagnostic(
+                            token,
+                            "text characters cannot be assigned; build a new text value instead",
+                        ));
+                    }
+                    return Err(diagnostic(
+                        token,
+                        format!("cannot assign to an item of {}", self.readable_type_name(array_type)),
+                    ));
+                };
+                if let ExprKind::Name { value: name, symbol: Some(symbol) } = &array.kind
+                    && !symbol.mutable
+                {
+                    return Err(diagnostic(token, format!("cannot modify const array {name:?}")));
+                }
+                self.check_array_index(index)?;
+                let mut value_type = self.check_expr(value)?;
+                if let Some(binary) = compound_assignment_operator(operator) {
+                    value_type = Self::binary_result_type(binary, element.ty(), value_type)
+                        .map_err(|message| diagnostic(token, format!("{operator}: {message}")))?;
+                }
+                if !Self::assignable(element.ty(), value_type) {
+                    return Err(diagnostic(
+                        &value.token,
+                        format!(
+                            "cannot assign {} to an item of {}",
+                            self.readable_type_name(value_type),
+                            self.readable_type_name(array_type)
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            Stmt::ArrayCall { .. } | Stmt::ArrayCopy { .. } => Ok(()),
         }
     }
 }

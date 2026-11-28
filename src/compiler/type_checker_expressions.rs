@@ -76,7 +76,7 @@ impl TypeChecker {
             return Err(diagnostic(&scrutinee.token, "match must contain at least one arm"));
         }
         let scrutinee_type = self.check_expr(scrutinee)?;
-        if matches!(scrutinee_type, Type::Class(_) | Type::ScratchList) {
+        if matches!(scrutinee_type, Type::Class(_) | Type::ScratchList | Type::Array(_)) {
             return Err(diagnostic(
                 &scrutinee.token,
                 "match requires an enum or scalar value",
@@ -143,7 +143,7 @@ impl TypeChecker {
             match &mut arm.body {
                 MatchArmBody::Expression(expression) if expression_context => {
                     let arm_type = self.check_expr(expression)?;
-                    if matches!(arm_type, Type::Class(_) | Type::ScratchList) {
+                    if matches!(arm_type, Type::Class(_) | Type::ScratchList | Type::Array(_)) {
                         return Err(diagnostic(
                             &expression.token,
                             "match arms must produce scalar or enum values",
@@ -406,6 +406,9 @@ impl TypeChecker {
             "==" | "!=" if matches!(left, Type::Class(_)) => {
                 Err("class instance identity comparisons are not implemented yet".to_string())
             }
+            "==" | "!=" if left.is_array() || right.is_array() => {
+                Err("arrays cannot be compared with == or !=; compare their items instead".to_string())
+            }
             "==" | "!="
                 if left == right
                     || left == Type::ScratchValue
@@ -452,6 +455,9 @@ impl TypeChecker {
     }
 
     fn assignable(expected: Type, actual: Type) -> bool {
+        if let (Type::Array(expected), Type::Array(actual)) = (expected, actual) {
+            return Self::assignable(expected.ty(), actual.ty());
+        }
         expected == Type::Any
             || expected == actual
             || (expected == Type::Float && actual == Type::Int)
@@ -482,7 +488,9 @@ impl TypeChecker {
                 BuiltinInputKind::Boolean => actual == Type::Bool,
                 BuiltinInputKind::Color => actual == Type::Text,
                 BuiltinInputKind::Note => matches!(actual, Type::Int | Type::Float),
-                BuiltinInputKind::Value => !matches!(actual, Type::Class(_) | Type::ScratchList),
+                BuiltinInputKind::Value => {
+                    !matches!(actual, Type::Class(_) | Type::ScratchList | Type::Array(_))
+                }
                 BuiltinInputKind::List => {
                     actual == Type::ScratchList
                         && matches!(
@@ -515,6 +523,170 @@ impl TypeChecker {
                     ),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    /// Check an expression whose type the context already knows, so that an
+    /// empty `[]` can take the declared array type.
+    fn check_expr_expecting(&mut self, expression: &mut Expr, expected: Option<Type>) -> Result<Type, String> {
+        if let (ExprKind::ArrayLiteral(items), Some(Type::Array(element))) = (&mut expression.kind, expected) {
+            let ty = self.check_array_literal(items, &expression.token, Some(element))?;
+            expression.ty = Some(ty);
+            return Ok(ty);
+        }
+        self.check_expr(expression)
+    }
+
+    /// The array type of `[items...]`, checked against `expected` when the context declares one.
+    fn check_array_literal(
+        &mut self,
+        items: &mut [Expr],
+        token: &Token,
+        expected: Option<ArrayElement>,
+    ) -> Result<Type, String> {
+        let mut element = expected;
+        for item in items.iter_mut() {
+            let actual = self.check_expr(item)?;
+            match element {
+                Some(current) if Self::assignable(current.ty(), actual) => {}
+                // Without a declared type, mixing int and float items makes a float array.
+                Some(ArrayElement::Int) if expected.is_none() && actual == Type::Float => {
+                    element = Some(ArrayElement::Float);
+                }
+                Some(current) => {
+                    return Err(diagnostic(
+                        &item.token,
+                        format!(
+                            "array item has type {}, but the array holds {}",
+                            self.readable_type_name(actual),
+                            self.readable_type_name(current.ty())
+                        ),
+                    ));
+                }
+                None => {
+                    element = Some(ArrayElement::from_type(actual).ok_or_else(|| {
+                        diagnostic(
+                            &item.token,
+                            format!(
+                                "arrays cannot hold {}; use int, float, bool, text, an enum, or Scratch.Generics.Value",
+                                self.readable_type_name(actual)
+                            ),
+                        )
+                    })?);
+                }
+            }
+        }
+        element.map(Type::Array).ok_or_else(|| {
+            diagnostic(
+                token,
+                "cannot infer the item type of an empty array; declare it, e.g. var items: Array<int> = []",
+            )
+        })
+    }
+
+    /// The array variable that `receiver` names, if it is one.
+    fn array_receiver(&self, receiver: &Expr) -> Option<Symbol> {
+        let ExprKind::Name { value, .. } = &receiver.kind else {
+            return None;
+        };
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(value))
+            .filter(|symbol| symbol.ty.is_array())
+            .cloned()
+    }
+
+    /// Resolve and check `array.method(arguments...)`. `statement` tells whether
+    /// the call stands alone (commands) or is used as a value (queries).
+    fn check_array_method(
+        &mut self,
+        array: &mut Expr,
+        method_name: &str,
+        arguments: &mut [Expr],
+        token: &Token,
+        statement: bool,
+    ) -> Result<ArrayMethod, String> {
+        let Type::Array(element) = self.check_expr(array)? else {
+            return Err("internal error: array method receiver is not an array".to_string());
+        };
+        let array_type = self.readable_type_name(Type::Array(element));
+        let method = ArrayMethod::from_name(method_name).ok_or_else(|| {
+            let available = ArrayMethod::ALL.map(ArrayMethod::name).join(", ");
+            diagnostic(
+                token,
+                format!("{array_type} has no method {method_name:?}; available methods: {available}"),
+            )
+        })?;
+        match (statement, method.result()) {
+            (true, Some(_)) => {
+                return Err(diagnostic(
+                    token,
+                    format!("array method {method_name:?} returns a value and must be used as an expression"),
+                ));
+            }
+            (false, None) => {
+                return Err(diagnostic(
+                    token,
+                    format!("array method {method_name:?} does not return a value"),
+                ));
+            }
+            _ => {}
+        }
+        if method.mutates() {
+            if let ExprKind::Name { value, symbol: Some(symbol) } = &array.kind {
+                if !symbol.mutable {
+                    return Err(diagnostic(token, format!("cannot modify const array {value:?}")));
+                }
+            }
+        }
+        let parameters = method.parameters();
+        if arguments.len() != parameters.len() {
+            return Err(diagnostic(
+                token,
+                format!(
+                    "array method {method_name:?} expects {} argument(s), got {}",
+                    parameters.len(),
+                    arguments.len()
+                ),
+            ));
+        }
+        for (argument, parameter) in arguments.iter_mut().zip(parameters) {
+            if *parameter == "index" {
+                self.check_array_index(argument)?;
+                continue;
+            }
+            let actual = self.check_expr(argument)?;
+            if !Self::assignable(element.ty(), actual) {
+                return Err(diagnostic(
+                    &argument.token,
+                    format!(
+                        "cannot pass {} to {method_name}() of {array_type}",
+                        self.readable_type_name(actual)
+                    ),
+                ));
+            }
+        }
+        Ok(method)
+    }
+
+    /// Check a 0-based array index: an `int` that is not a negative literal.
+    fn check_array_index(&mut self, index: &mut Expr) -> Result<(), String> {
+        let index_type = self.check_expr(index)?;
+        if index_type != Type::Int {
+            return Err(diagnostic(
+                &index.token,
+                format!("array index must be int, got {}", self.readable_type_name(index_type)),
+            ));
+        }
+        if matches!(&index.kind, ExprKind::Unary { operator, operand }
+            if operator == "-" && matches!(operand.kind, ExprKind::Number(_)))
+        {
+            return Err(diagnostic(
+                &index.token,
+                "array indices start at 0; negative indices are not supported",
+            ));
         }
         Ok(())
     }
@@ -569,6 +741,29 @@ impl TypeChecker {
         }
         if self.check_class_constructor_call(expression)? {
             return Ok(expression.ty.unwrap());
+        }
+        if let ExprKind::Call {
+            name,
+            receiver: Some(receiver),
+            arguments,
+            ..
+        } = &mut expression.kind
+        {
+            if self.array_receiver(receiver).is_some() {
+                let method_name = name.rsplit('.').next().unwrap_or(name).to_string();
+                let mut array = (**receiver).clone();
+                let mut arguments = std::mem::take(arguments);
+                let method =
+                    self.check_array_method(&mut array, &method_name, &mut arguments, &call_token, false)?;
+                let ty = method.result().expect("checked array query returns a value");
+                expression.kind = ExprKind::ArrayCall {
+                    array: Box::new(array),
+                    method,
+                    arguments,
+                };
+                expression.ty = Some(ty);
+                return Ok(ty);
+            }
         }
         let method_call = if let ExprKind::Call {
             name,
@@ -805,11 +1000,22 @@ impl TypeChecker {
             }
             ExprKind::Index { object, index } => {
                 let object_type = self.check_expr(object)?;
+                if let Type::Array(element) = object_type {
+                    if !matches!(object.kind, ExprKind::Name { .. }) {
+                        return Err(diagnostic(
+                            &expression.token,
+                            "only array variables can be indexed; store the array in a variable first",
+                        ));
+                    }
+                    self.check_array_index(index)?;
+                    expression.ty = Some(element.ty());
+                    return Ok(element.ty());
+                }
                 if !matches!(object_type, Type::Text | Type::ScratchValue) {
                     return Err(diagnostic(
                         &expression.token,
                         format!(
-                            "cannot index {}; only text and Scratch.Generics.Value support [index]",
+                            "cannot index {}; only arrays, text, and Scratch.Generics.Value support [index]",
                             self.readable_type_name(object_type)
                         ),
                     ));
@@ -838,6 +1044,10 @@ impl TypeChecker {
                     ty
                 });
             }
+            ExprKind::ArrayLiteral(items) => self.check_array_literal(items, &call_token, None)?,
+            ExprKind::ArrayCall { method, .. } => method
+                .result()
+                .ok_or_else(|| "internal error: array command used as a value".to_string())?,
         };
         expression.ty = Some(ty);
         Ok(ty)

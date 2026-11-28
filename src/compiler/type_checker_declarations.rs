@@ -5,6 +5,7 @@ impl TypeChecker {
                 .map(|class| class.name.clone()).unwrap_or_else(|| ty.name().to_string()),
             Type::Enum(id) => self.enums.values().find(|enumeration| enumeration.id == id)
                 .map(|enumeration| enumeration.name.clone()).unwrap_or_else(|| ty.name().to_string()),
+            Type::Array(element) => format!("Array<{}>", self.readable_type_name(element.ty())),
             _ => ty.name().to_string(),
         }
     }
@@ -135,7 +136,7 @@ impl TypeChecker {
                     Type::Bool => " %b",
                     Type::Text | Type::Any | Type::ScratchValue => " %s",
                     Type::Int | Type::Float | Type::Class(_) | Type::Enum(_) => " %n",
-                    Type::ScratchList => unreachable!("Scratch lists cannot be method parameters"),
+                    Type::ScratchList | Type::Array(_) => unreachable!("lists cannot be method parameters"),
                 });
             }
             if self.used_proccodes.insert(proccode.clone()) {
@@ -213,6 +214,12 @@ impl TypeChecker {
                     return Err(diagnostic(
                         &field.token,
                         "Scratch lists are named resources and cannot be class fields",
+                    ));
+                }
+                if field.ty.is_array() {
+                    return Err(diagnostic(
+                        &field.token,
+                        "array class fields are not supported yet; declare the array at module scope",
                     ));
                 }
                 if !field_names.insert(field.name.as_str()) {
@@ -378,6 +385,18 @@ impl TypeChecker {
                 "Scratch lists are static resources and cannot be returned from functions",
             ));
         }
+        if return_type.is_some_and(Type::is_array) {
+            return Err(diagnostic(
+                name_token,
+                "functions cannot return arrays yet; write the result into a module-scope array",
+            ));
+        }
+        if let Some(parameter) = parameters.iter().find(|parameter| parameter.ty.is_array()) {
+            return Err(diagnostic(
+                &parameter.token,
+                "array parameters are not supported yet; use a module-scope array instead",
+            ));
+        }
         if let Some(parameter) = parameters
             .iter()
             .find(|parameter| parameter.ty == Type::ScratchList)
@@ -443,7 +462,7 @@ impl TypeChecker {
                 Type::Bool => " %b",
                 Type::Text | Type::Any | Type::ScratchValue => " %s",
                 Type::Int | Type::Float | Type::Class(_) | Type::Enum(_) => " %n",
-                Type::ScratchList => unreachable!("Scratch lists cannot be procedure arguments"),
+                Type::ScratchList | Type::Array(_) => unreachable!("lists cannot be procedure arguments"),
             });
         }
         let signature_arguments = arguments

@@ -239,3 +239,109 @@ scene Game {
         assert_eq!(wav_info(&wav), Some((22050, 100)));
     }
 }
+
+#[cfg(test)]
+mod scene_array_tests {
+    use super::*;
+
+    #[test]
+    fn scene_arrays_go_to_stage_and_sprite_lists_and_reject_name_clashes() {
+        let directory = std::env::temp_dir().join(format!("rake-scene-arrays-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(directory.join("scenes")).unwrap();
+        fs::create_dir_all(directory.join("src")).unwrap();
+        fs::write(directory.join("src/stage.rk"), "var shared: Array<int> = [1]").unwrap();
+        fs::write(
+            directory.join("src/player.rk"),
+            "var shared: Array<int> = [2]\nevent Scratch.Events.greenFlag { var mine: Array<text> = [\"a\"]\nvar copy: Array<int> = shared }",
+        )
+        .unwrap();
+        fs::write(
+            directory.join("scenes/main.rks"),
+            "scene Main {\n  stage { scripts: [\"../src/stage.rk\"] }\n  sprite Player { scripts: [\"../src/player.rk\"] }\n}",
+        )
+        .unwrap();
+        let compilation = compile_scene(&directory.join("scenes/main.rks")).expect("scene should compile");
+        let targets = compilation.project["targets"].as_array().unwrap();
+        let names = |target: &Value| {
+            let mut names = target["lists"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|list| list[0].as_str().unwrap().to_string())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        // Module-scope arrays with the same name are one shared Stage list.
+        assert_eq!(names(&targets[0]), vec!["shared"]);
+        assert_eq!(names(&targets[1]), vec!["copy", "mine"]);
+
+        fs::write(directory.join("src/stage.rk"), "event Scratch.Events.greenFlag { var mine: Array<int> = [1] }").unwrap();
+        let error = compile_scene(&directory.join("scenes/main.rks")).err().unwrap();
+        assert!(error.message.contains("local array \"mine\""), "{}", error.message);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod scene_text_tests {
+    use super::*;
+
+    fn scene_project(name: &str, stage: &str, player: &str, player_costume: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("rake-scene-text-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        for folder in ["scenes", "src", "assets"] {
+            fs::create_dir_all(directory.join(folder)).unwrap();
+        }
+        fs::write(directory.join("src/stage.rk"), stage).unwrap();
+        fs::write(directory.join("src/player.rk"), player).unwrap();
+        fs::write(directory.join(format!("assets/{player_costume}.svg")), "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>").unwrap();
+        fs::write(
+            directory.join("scenes/main.rks"),
+            format!("scene Main {{\n  stage {{ scripts: [\"../src/stage.rk\"] }}\n  sprite Player {{ costume: \"../assets/{player_costume}.svg\"\n scripts: [\"../src/player.rk\"] }}\n  sprite Other {{}}\n}}"),
+        )
+        .unwrap();
+        directory
+    }
+
+    #[test]
+    fn helper_costumes_go_only_to_sprites_that_read_letter_case() {
+        let directory = scene_project(
+            "sprite",
+            "var loud: text = Text.toUpper(\"a\")",
+            "var exact: bool = Text.equalsExact(\"a\", \"b\")",
+            "idle",
+        );
+        let compilation = compile_scene(&directory.join("scenes/main.rks")).expect("scene should compile");
+        let targets = compilation.project["targets"].as_array().unwrap();
+        let costume_count = |target: &Value| target["costumes"].as_array().unwrap().len();
+        assert_eq!(costume_count(&targets[1]), 28);
+        assert_eq!(targets[1]["costumes"][0]["name"], "idle");
+        assert_eq!(costume_count(&targets[2]), 1);
+        // One ASCII table on the Stage, shared by both scripts.
+        let tables = targets[0]["lists"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|list| list[0] == "__rake_lib_text_ascii")
+            .count();
+        assert_eq!(tables, 1);
+        let helper = &targets[1]["costumes"][1]["md5ext"];
+        assert!(compilation.assets.iter().any(|(name, _)| json!(name) == *helper));
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn rejects_case_reading_text_functions_on_the_stage_and_lowercase_costume_names() {
+        let directory = scene_project("stage", "var exact: bool = Text.isUpper(\"a\")", "var n: int = 1", "idle");
+        let error = compile_scene(&directory.join("scenes/main.rks")).err().unwrap();
+        assert!(error.message.contains("Stage script"), "{}", error.message);
+        fs::remove_dir_all(&directory).unwrap();
+
+        let directory = scene_project("costume", "var n: int = 1", "var code: int = Text.codeAt(\"a\", 0)", "q");
+        let error = compile_scene(&directory.join("scenes/main.rks")).err().unwrap();
+        assert!(error.message.contains("costume \"q\""), "{}", error.message);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+}

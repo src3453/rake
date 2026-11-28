@@ -40,6 +40,26 @@ fn semantic_token_data_with(source: &str, occurrences: Vec<SymbolOccurrence>) ->
                 Some(types["type"])
             }
             SourceTokenKind::Identifier
+                if token.text == "Array" && tokens.get(token_index + 1).is_some_and(|next| next.text == "<") =>
+            {
+                Some(types["type"])
+            }
+            SourceTokenKind::Identifier if array_method_at(&tokens, token_index, &occurrences).is_some() => {
+                Some(types["function"])
+            }
+            SourceTokenKind::Identifier if text_function_at(&tokens, token_index).is_some() => {
+                Some(types["function"])
+            }
+            SourceTokenKind::Identifier
+                if tokens.get(token_index + 1).is_some_and(|next| next.text == ".")
+                    && tokens.get(token_index + 2).is_some_and(|member| {
+                        text_function_descriptions().iter().any(|function| function.name == member.text)
+                    })
+                    && is_builtin_text_namespace(&tokens, &token.text) =>
+            {
+                Some(types["namespace"])
+            }
+            SourceTokenKind::Identifier
                 if imported_scratch_type_at(&tokens, token_index).is_some()
                     && is_type_context(
                         &tokens,
