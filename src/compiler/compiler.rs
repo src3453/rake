@@ -87,6 +87,10 @@ struct CompiledUnit {
     target_variables: Map<String, Value>,
     /// Lists that store the target's local Rake arrays.
     target_lists: Map<String, Value>,
+    /// Names of the `sprite` variables and lists among the target's own.
+    sprite_names: std::collections::HashSet<String>,
+    /// The first `sprite` declaration, which a Stage script may not contain.
+    first_sprite_declaration: Option<Token>,
     block_count: usize,
     ir: Option<String>,
     /// Custom blocks that came from library modules.
@@ -121,6 +125,10 @@ fn compile_statements(
     let mut symbols = TypeChecker::new(runtime)
         .with_modules(module_names.clone())
         .check(&mut statements)?;
+    let first_sprite_declaration = statements.iter().find_map(|statement| match statement {
+        Stmt::VarDecl { sprite: true, token, .. } => Some(token.clone()),
+        _ => None,
+    });
     let unused_library_symbols = prune_unused_library_functions(&mut statements);
     let mut library_procedure_list = Vec::new();
     library_procedures(&statements, module_names, &mut library_procedure_list);
@@ -201,6 +209,9 @@ fn compile_statements(
             StorageClass::Target => {
                 target_variables.insert(symbol.id.clone(), entry);
             }
+            StorageClass::ProjectList if symbol.sprite => {
+                target_lists.insert(symbol.id.clone(), entry);
+            }
             StorageClass::ProjectList => {
                 stage_lists.insert(symbol.id.clone(), entry);
             }
@@ -214,6 +225,12 @@ fn compile_statements(
         stage_lists,
         target_variables,
         target_lists,
+        sprite_names: symbols
+            .iter()
+            .filter(|symbol| symbol.sprite)
+            .map(|symbol| symbol.scratch_name.clone())
+            .collect(),
+        first_sprite_declaration,
         block_count,
         ir,
         library_procedures: library_procedure_list,
@@ -289,10 +306,8 @@ fn project_document(targets: Vec<Value>) -> Value {
         if let Some(blocks) = target.get("blocks").and_then(Value::as_object) {
             for block in blocks.values() {
                 if let Some(opcode) = block.get("opcode").and_then(Value::as_str) {
-                    if opcode.starts_with("pen_") {
-                        extensions.insert("pen");
-                    } else if opcode.starts_with("music_") {
-                        extensions.insert("music");
+                    if let Some(extension) = extension_for_opcode(opcode) {
+                        extensions.insert(extension);
                     }
                 }
             }

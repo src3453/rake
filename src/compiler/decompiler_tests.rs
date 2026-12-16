@@ -102,7 +102,7 @@ mod decompiler_tests {
         let player = file_text(&decompilation, "src/Player_1.rk");
         for expected in [
             "var variable: float = 0 // Scratch name: \"スコア\"",
-            "var speed: float = 5 // local to \"Player 1\"",
+            "sprite var speed: float = 5\n",
             "var items: Scratch.Generics.List = SList.new() // 2 initial item(s) not restored",
             "// Scratch custom block: \"jump %s\"\nwarp fn jump(height: Scratch.Generics.Value) {",
             "    Motion.changeYBy(height)",
@@ -137,12 +137,13 @@ mod decompiler_tests {
         assert!(scene.contains("rotation_style: \"left-right\""), "{scene}");
 
         assert!(!decompilation.warnings.iter().any(|warning| warning.contains("pen_clear")));
-        assert!(decompilation.warnings.iter().any(|warning| warning.contains("sprite-local variable \"speed\"")));
 
         // The recompiled project keeps the targets, variables, and custom block.
         let targets = compiled.project["targets"].as_array().unwrap();
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[1]["name"], json!("Player_1"));
+        let speed = |target: &Value| target["variables"].as_object().unwrap().values().any(|entry| entry[0] == "speed");
+        assert!(speed(&targets[1]) && !speed(&targets[0]));
         let blocks = targets[1]["blocks"].as_object().unwrap();
         let opcodes = blocks.values().filter_map(|block| block["opcode"].as_str()).collect::<HashSet<_>>();
         for opcode in ["procedures_definition", "sensing_keypressed", "data_addtolist", "event_broadcast", "motion_changeyby", "pen_clear"] {
@@ -151,6 +152,37 @@ mod decompiler_tests {
         assert_eq!(compiled.project["extensions"], json!(["pen"]));
         let prototype = blocks.values().find(|block| block["opcode"] == json!("procedures_prototype")).unwrap();
         assert_eq!(prototype["mutation"]["warp"], json!("true"));
+    }
+
+    #[test]
+    fn decompiles_variable_and_list_monitors() {
+        let (mut project, assets) = sample_project();
+        project["monitors"] = json!([
+            {"id": "var1", "mode": "large", "opcode": "data_variable", "params": {"VARIABLE": "スコア"}, "spriteName": null,
+             "value": 0, "width": 0, "height": 0, "x": 5, "y": 500, "visible": true, "sliderMin": 0, "sliderMax": 100, "isDiscrete": true},
+            {"id": "list1", "mode": "list", "opcode": "data_listcontents", "params": {"LIST": "items"}, "spriteName": null,
+             "value": [], "width": 480, "height": 360, "x": 0, "y": 0, "visible": true},
+            {"id": "var2", "mode": "slider", "opcode": "data_variable", "params": {"VARIABLE": "speed"}, "spriteName": "Player 1",
+             "value": 0, "width": 0, "height": 0, "x": 40, "y": 60, "visible": false, "sliderMin": 0, "sliderMax": 10, "isDiscrete": true},
+            {"id": "timer", "mode": "default", "opcode": "sensing_timer", "params": {}, "spriteName": null,
+             "value": 0, "width": 0, "height": 0, "x": 5, "y": 5, "visible": true}
+        ]);
+        let (decompilation, compiled) = decompile_and_recompile("monitors", &project, &assets);
+        let scene = file_text(&decompilation, "scenes/main.rks");
+        for expected in [
+            "monitor variable { position: (5, 360), maximized: true }",
+            "monitor items { maximized: true }",
+            "monitor speed { position: (40, 60), visible: false }",
+        ] {
+            assert!(scene.contains(expected), "missing {expected:?} in\n{scene}");
+        }
+        for expected in ["slider monitor", "sensing_timer"] {
+            assert!(decompilation.warnings.iter().any(|warning| warning.contains(expected)), "{:?}", decompilation.warnings);
+        }
+        let monitors = compiled.project["monitors"].as_array().unwrap();
+        assert_eq!(monitors.len(), 3);
+        assert_eq!((monitors[1]["width"].clone(), monitors[1]["height"].clone()), (json!(480), json!(360)));
+        assert_eq!(monitors[2]["spriteName"], json!("Player_1"));
     }
 
     #[test]
@@ -188,6 +220,55 @@ mod decompiler_tests {
                 decompilation.warnings
             );
         }
+    }
+
+    #[test]
+    fn generated_extension_blocks_decompile_and_keep_their_extension_ids() {
+        let (project, assets, _) = compile_source(
+            "use Scratch.Extension.Text2Speech as Speech\nuse Scratch.Extension.Ev3 as Ev3\nSpeech.setVoice(\"GIANT\")\nSpeech.speakAndWait(\"hi\")\nvar d: float = Ev3.getDistance()",
+        ).unwrap();
+        let assets = assets.into_iter().collect::<HashMap<_, _>>();
+        let (decompilation, compiled) = decompile_and_recompile("generated-extensions", &project, &assets);
+        let sprite = decompilation
+            .files
+            .iter()
+            .filter(|file| file.path.starts_with("src/"))
+            .map(|file| String::from_utf8(file.contents.clone()).unwrap())
+            .collect::<String>();
+        for expected in [
+            "use Scratch.Extension.Text2Speech as Text2Speech",
+            "Text2Speech.setVoice(\"GIANT\")",
+            "Text2Speech.speakAndWait(\"hi\")",
+            "Ev3.getDistance()",
+        ] {
+            assert!(sprite.contains(expected), "missing {expected:?} in\n{sprite}");
+        }
+        assert!(decompilation.warnings.iter().all(|warning| !warning.contains("unsupported")), "{:?}", decompilation.warnings);
+        assert_eq!(compiled.project["extensions"], json!(["ev3", "text2speech"]));
+    }
+
+    #[test]
+    fn extension_hat_blocks_decompile_to_events() {
+        let (project, assets, _) = compile_source(
+            "use Scratch.Extension.Microbit as Microbit\nuse Scratch.Extension.Ev3 as Ev3\nevent Microbit.whenGesture(\"jumped\") { Scratch.Looks.hide() }\nevent Ev3.whenDistanceLessThan(7) { Scratch.Looks.show() }",
+        ).unwrap();
+        let assets = assets.into_iter().collect::<HashMap<_, _>>();
+        let (decompilation, compiled) = decompile_and_recompile("extension-hats", &project, &assets);
+        let sprite = decompilation
+            .files
+            .iter()
+            .filter(|file| file.path.starts_with("src/"))
+            .map(|file| String::from_utf8(file.contents.clone()).unwrap())
+            .collect::<String>();
+        for expected in [
+            "use Scratch.Extension.Microbit as Microbit",
+            "event Microbit.whenGesture(\"jumped\") {",
+            "event Ev3.whenDistanceLessThan(7) {",
+        ] {
+            assert!(sprite.contains(expected), "missing {expected:?} in\n{sprite}");
+        }
+        assert!(decompilation.warnings.iter().all(|warning| !warning.contains("unsupported")), "{:?}", decompilation.warnings);
+        assert_eq!(compiled.project["extensions"], json!(["ev3", "microbit"]));
     }
 
     #[test]

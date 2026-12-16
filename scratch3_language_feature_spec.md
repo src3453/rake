@@ -127,6 +127,7 @@ const fn main() {
 
 -   `const`: 再代入不可の束縛
 -   `var`: 再代入可能な変数
+-   `sprite var` / `sprite const`: モジュール直下で宣言する、このスプライトのみの変数（5.4節の格納先を参照）
 -   `fn`: 関数・メソッド定義
 -   `if` / `else`
 -   `for` / `while` / `loop`
@@ -385,7 +386,7 @@ structは値型として導入する候補だが、Scratch上での動的な格�
 
 Scratch変数へ単純に展開すると、複数イベントやクローンでローカル変数が衝突する可能性がある。
 
-現在の初期割り当てでは、モジュール直下の束縛をStage共有変数、関数内または制御ブロック内の束縛を実行先ターゲットの変数、関数引数をScratchカスタムブロック引数として表す。Scratchのターゲット変数は呼び出しごとのフレームではないため、複数スクリプト間のローカル状態分離とyieldをまたぐ状態は別途Loweringする。
+現在の初期割り当てでは、モジュール直下の束縛をStage共有変数、`sprite` 接頭辞を付けたモジュール直下の束縛を実行先Spriteの変数（クローンごとに複製される）、関数内または制御ブロック内の束縛を実行先ターゲットの変数、関数引数をScratchカスタムブロック引数として表す。Scratchのターゲット変数は呼び出しごとのフレームではないため、複数スクリプト間のローカル状態分離とyieldをまたぐ状態は別途Loweringする。
 
 そのため、次を設計する。
 
@@ -427,7 +428,7 @@ inventory.hide()
 
 `SList.new()` はモジュール直下の変数宣言で使い、変数名をScratchリスト名としてStage共有リストを生成する。リストハンドルは再代入できず、関数の引数・戻り値やクラスフィールドには使えない。`add`、`insert`、`set`、`get`、`delete`、`clear`、`length`、`contains`、`indexOf`、`show`、`hide` は対応するScratch標準ブロックへLoweringする。`get` は `SValue` を返し、`get` / `set` / `insert` / `delete` の添字は1始まりとする。`indexOf` は不一致時に `0` を返す。
 
-この初期実装ではStage所有のリストを生成する。Sprite所有リストとリストの初期要素は別途定義する。Rake配列のBackend表現は5.5.1節で定める。
+既定ではStage所有のリストを生成し、`sprite var` で宣言するとSprite所有のリストを生成する。リストの初期要素は別途定義する。Rake配列のBackend表現は5.5.1節で定める。
 
 ### 5.5.1 Rake配列（`Array<T>`）
 
@@ -457,7 +458,7 @@ var backup: Array<int> = scores       // 要素のコピー
 
 **格納先**
 
-- 格納先は通常の変数と同じ規則で決める。モジュール直下の配列はStage所有リスト、関数・イベント・ブロック内の配列は実行先ターゲット所有のリスト（Spriteのクローンはリストも複製する）。
+- 格納先は通常の変数と同じ規則で決める。モジュール直下の配列はStage所有リスト（`sprite` を付けると実行先Sprite所有リスト）、関数・イベント・ブロック内の配列は実行先ターゲット所有のリスト（Spriteのクローンはリストも複製する）。
 - リスト名は変数名。シーンでは同名のモジュール直下配列を1つのStageリストとして共有し、Spriteのローカル配列とStageリストの名前が衝突するとエラーにする。
 - リストのJSON上の初期値は空で、宣言を実行したときに「すべて削除」と「追加」で初期化する（変数宣言と同じく緑の旗で毎回初期化される）。
 
@@ -703,7 +704,7 @@ project/
 
 Scratch と TurboWarp では利用できる拡張機能が異なるため、`.rks` の Scene 直下に `runtime: "scratch"` または `runtime: "turbowarp"` を指定する。省略時は Scratch を対象とする。単体 `.rk` のコンパイルでは `--runtime scratch|turbowarp` で指定し、省略時は Scratch とする。
 
-組み込み拡張ブロックは `Scratch.Extension.<ExtensionName>` 名前空間に置き、ブロックカタログには Scratch の拡張IDと対応ランタイムを記録する。生成する `.sb3` の `extensions` には、実際に使用した拡張IDだけを出力する。Pen と Music は両ランタイム共通の拡張として提供する。TurboWarp のURL指定カスタム拡張は、拡張のURLをプロジェクトへ渡す仕組みを別途実装するまで対象外とする。
+組み込み拡張ブロックは `Scratch.Extension.<ExtensionName>` 名前空間に置き、ブロックカタログには Scratch の拡張IDと対応ランタイムを記録する。生成する `.sb3` の `extensions` には、実際に使用した拡張IDだけを出力する。Pen と Music は手書きの短い名前で、そのほかの Scratch 同梱拡張（Text2Speech、Translate、VideoSensing、Microbit、Wedo2、Ev3、Boost、GdxFor、MakeyMakey）は scratch-vm の拡張定義から自動生成し、関数名にopcode、引数名にScratchの引数名のlowerCamelCaseを使う。これらは両ランタイム共通で、TurboWarp 専用の `Scratch.Extension.TurboWarp` は TurboWarp ランタイムだけで使える。ハットブロックは `event Scratch.Extension.<Name>.<opcode>(<選択値>)` として書き、選択値はリテラル（メニューは文字列または数値、数値入力は数値）とする。生成した `.sb3` では、メニューは影ブロック、数値と文字列は影入力として出力する。行列入力と非表示ブロックの対応は今後の課題とする。TurboWarp のURL指定カスタム拡張は、拡張のURLをプロジェクトへ渡す仕組みを別途実装するまで対象外とする。
 
 ### 7.3 シーン定義
 
@@ -737,6 +738,9 @@ Scene は Scratch の Stage ターゲットを1つ持ち、0個以上の Sprite 
 -   Sprite の初期座標・大きさ・向き・表示状態
 -   Stage と Sprite それぞれへの `.rk` スクリプト割り当て
 -   Sprite のレイヤー・表示順序
+-   変数・リストのモニターの位置、大きさ、表示状態、最大化表示
+
+`stage` と `sprite` は `monitor <name> { position, size, visible, maximized }` を0個以上持てる。`<name>` はそのターゲットが所有する変数またはリストの Scratch 名であり、共有変数は `stage`、`sprite var` とローカル変数は所有する `sprite` に書く。`position` は 480×360 のステージの左上を原点とするモニター左上の座標、`size` はリスト専用の幅と高さとする。`maximized` は変数では Scratch の大きな表示（`large`）、リストではステージ全体（480×360）を表し、リストでは `position`・`size` と併用できない。スライダー表示と、変数・リスト以外のモニターは対象外とする。
 
 複数のコスチュームや背景、初期変数、Prefab、Clone、衝突グループは後続仕様で定める。
 
@@ -755,6 +759,7 @@ Scene は Scratch の Stage ターゲットを1つ持ち、0個以上の Sprite 
 -   `main.rks` がある場合、初期 Scene が定義され、全 `transition` の遷移元・遷移先が解決できること
 -   参照された `.rk` ソースとアセットが存在すること
 -   値の型と範囲が対応する Scratch ターゲットの制約に適合すること
+-   `monitor` が同じターゲットの変数またはリストを指し、その種類で使えるプロパティだけを持つこと
 -   `.rk` ソースのスクリプトを割り当て先の Stage または Sprite に生成できること
 
 ### 7.5 Scene / Sprite / Prefab / Instance

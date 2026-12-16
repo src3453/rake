@@ -241,6 +241,9 @@ struct Symbol {
     semantic_id: String,
     argument_id: Option<String>,
     storage: StorageClass,
+    /// Declared with the `sprite` prefix: module-scope, but owned by the sprite that
+    /// runs the script instead of the Stage.
+    sprite: bool,
     initial_value: Value,
 }
 

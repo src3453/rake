@@ -222,6 +222,11 @@ fn field_ref(block: &Value, field: &str) -> Option<(String, Option<String>)> {
     Some((name, id))
 }
 
+/// The declaration prefix of a variable or list that belongs to the sprite `owner`.
+fn sprite_prefix(owner: &Option<String>) -> &'static str {
+    if owner.is_some() { "sprite " } else { "" }
+}
+
 fn json_scalar_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -538,6 +543,19 @@ impl<'a> Renderer<'a> {
         let short = namespace.strip_prefix("Scratch.").unwrap_or(namespace).to_string();
         self.used_namespaces.insert(short.clone());
         Some(format!("{short}.{member}({})", arguments.join(", ")))
+    }
+
+    /// The literal that a generated hat block holds for `argument`, as an event selector.
+    fn event_selector(&mut self, hat: &'a Value, argument: &ExtensionEventArgument) -> String {
+        let text = self.value_input(hat, argument.input).text;
+        let literal = text.trim_matches('"');
+        let is_number = literal.parse::<f64>().is_ok();
+        // A selector must be a literal; a reporter in the input falls back to the block's default.
+        if (argument.number && !is_number) || (!text.starts_with('"') && !is_number) {
+            self.note(format!("event selector {text} replaced with {:?}", argument.default));
+            return if argument.number { argument.default.to_string() } else { rake_string(argument.default) };
+        }
+        if argument.number { literal.to_string() } else { rake_string(literal) }
     }
 
     fn operators_call(&mut self, member: &str, arguments: &[&DExpr], ty: DTy) -> DExpr {
@@ -944,8 +962,8 @@ pub fn decompile_project(project: &Value, assets: &HashMap<String, Vec<u8>>) -> 
         messages.insert(name.clone(), rake);
     }
 
-    // Variables and lists. Every Rake module-level variable is a Stage variable, so
-    // sprite-local ("for this sprite only") variables are promoted with unique names.
+    // Variables and lists. "For this sprite only" ones become `sprite var`; their names
+    // must differ from the Stage's, but two sprites may use the same name.
     let mut decompile = DecompileProject {
         builtins: builtin_blocks(),
         messages,
@@ -958,6 +976,7 @@ pub fn decompile_project(project: &Value, assets: &HashMap<String, Vec<u8>>) -> 
         stage_list_names: HashMap::new(),
     };
     let mut target_data = Vec::new();
+    let mut stage_taken = global_taken.clone();
     for (index, target) in targets.iter().enumerate() {
         let is_stage = index == 0;
         let (rake_name, scratch_name) = target_names[index].clone();
@@ -974,20 +993,16 @@ pub fn decompile_project(project: &Value, assets: &HashMap<String, Vec<u8>>) -> 
             taken: HashSet::new(),
         };
         let owner = (!is_stage).then(|| scratch_name.clone());
+        let mut target_taken = stage_taken.clone();
         if let Some(variables) = target["variables"].as_object() {
             for (id, entry) in variables {
                 let scratch = entry.get(0).map(json_scalar_text).unwrap_or_default();
                 let base = rake_identifier(&scratch, "variable");
-                let base = if is_stage || !global_taken.contains(&base) { base } else { format!("{rake_name}_{base}") };
-                let rake = unique_name(&base, &mut global_taken);
+                let base = if is_stage || !target_taken.contains(&base) { base } else { format!("{rake_name}_{base}") };
+                let rake = unique_name(&base, &mut target_taken);
                 let cloud = entry.get(2) == Some(&json!(true));
                 if cloud {
                     warnings.push(format!("cloud variable {scratch:?} becomes a normal variable"));
-                }
-                if !is_stage {
-                    warnings.push(format!(
-                        "sprite-local variable {scratch:?} of {scratch_name:?} becomes the Stage variable {rake} (Rake has no sprite-local module variables yet)"
-                    ));
                 }
                 let key = format!("v{index}:{id}");
                 decompile.variables.insert(key.clone(), DecompiledVariable {
@@ -1010,16 +1025,11 @@ pub fn decompile_project(project: &Value, assets: &HashMap<String, Vec<u8>>) -> 
             for (id, entry) in lists {
                 let scratch = entry.get(0).map(json_scalar_text).unwrap_or_default();
                 let base = rake_identifier(&scratch, "list");
-                let base = if is_stage || !global_taken.contains(&base) { base } else { format!("{rake_name}_{base}") };
-                let rake = unique_name(&base, &mut global_taken);
+                let base = if is_stage || !target_taken.contains(&base) { base } else { format!("{rake_name}_{base}") };
+                let rake = unique_name(&base, &mut target_taken);
                 let items = entry.get(1).and_then(Value::as_array).map_or(0, Vec::len);
                 if items > 0 {
                     warnings.push(format!("the {items} initial item(s) of list {scratch:?} are not restored"));
-                }
-                if !is_stage {
-                    warnings.push(format!(
-                        "sprite-local list {scratch:?} of {scratch_name:?} becomes the Stage list {rake}"
-                    ));
                 }
                 let key = format!("l{index}:{id}");
                 decompile.lists.insert(key.clone(), DecompiledList { rake, scratch: scratch.clone(), items, owner: owner.clone() });
@@ -1032,6 +1042,10 @@ pub fn decompile_project(project: &Value, assets: &HashMap<String, Vec<u8>>) -> 
                 }
             }
         }
+        if is_stage {
+            stage_taken = target_taken.clone();
+        }
+        global_taken.extend(target_taken);
         target_data.push(data);
     }
 
@@ -1119,6 +1133,7 @@ pub fn decompile_project(project: &Value, assets: &HashMap<String, Vec<u8>>) -> 
         }
     }
 
+    let monitor_blocks = decompile_monitors(project, &decompile, &target_data, &mut warnings);
     let mut files = Vec::new();
     let mut flag_counter = 0;
     let mut scene_targets = Vec::new();
@@ -1163,6 +1178,25 @@ pub fn decompile_project(project: &Value, assets: &HashMap<String, Vec<u8>>) -> 
                 "control_start_as_clone" => {
                     renderer.used_namespaces.insert("Events".to_string());
                     "event Events.cloneStart {".to_string()
+                }
+                _ if extension_event_block_for_opcode(opcode).is_some() => {
+                    let block = extension_event_block_for_opcode(opcode).unwrap();
+                    let (namespace, member) = block.name.rsplit_once('.').unwrap();
+                    let alias = namespace.rsplit('.').next().unwrap();
+                    renderer.used_namespaces.insert(format!(
+                        "Extension.{} as {alias}",
+                        namespace.strip_prefix("Scratch.Extension.").unwrap()
+                    ));
+                    let arguments = block
+                        .arguments
+                        .iter()
+                        .map(|argument| renderer.event_selector(hat, argument))
+                        .collect::<Vec<_>>();
+                    if arguments.is_empty() {
+                        format!("event {alias}.{member} {{")
+                    } else {
+                        format!("event {alias}.{member}({}) {{", arguments.join(", "))
+                    }
                 }
                 "event_whenbroadcastreceived" => {
                     let name = field_text(hat, "BROADCAST_OPTION").unwrap_or("message1");
@@ -1296,14 +1330,11 @@ pub fn decompile_project(project: &Value, assets: &HashMap<String, Vec<u8>>) -> 
             if variable.rake != variable.scratch {
                 comment.push(format!("Scratch name: {}", rake_string(&variable.scratch)));
             }
-            if let Some(owner) = &variable.owner {
-                comment.push(format!("local to {}", rake_string(owner)));
-            }
             if variable.cloud {
                 comment.push("cloud variable".to_string());
             }
             let comment = if comment.is_empty() { String::new() } else { format!(" // {}", comment.join("; ")) };
-            declarations.push((variable.rake.clone(), format!("var {}: {annotation} = {initial}{comment}", variable.rake)));
+            declarations.push((variable.rake.clone(), format!("{}var {}: {annotation} = {initial}{comment}", sprite_prefix(&variable.owner), variable.rake)));
         }
         for key in &declared_lists {
             let list = &decompile.lists[key];
@@ -1311,14 +1342,11 @@ pub fn decompile_project(project: &Value, assets: &HashMap<String, Vec<u8>>) -> 
             if list.rake != list.scratch {
                 comment.push(format!("Scratch name: {}", rake_string(&list.scratch)));
             }
-            if let Some(owner) = &list.owner {
-                comment.push(format!("local to {}", rake_string(owner)));
-            }
             if list.items > 0 {
                 comment.push(format!("{} initial item(s) not restored", list.items));
             }
             let comment = if comment.is_empty() { String::new() } else { format!(" // {}", comment.join("; ")) };
-            declarations.push((list.rake.clone(), format!("var {}: Scratch.Generics.List = SList.new(){comment}", list.rake)));
+            declarations.push((list.rake.clone(), format!("{}var {}: Scratch.Generics.List = SList.new(){comment}", sprite_prefix(&list.owner), list.rake)));
         }
         declarations.sort();
         if !declarations.is_empty() {
@@ -1449,6 +1477,7 @@ pub fn decompile_project(project: &Value, assets: &HashMap<String, Vec<u8>>) -> 
             properties.push(format!("rotation_style: {}", rake_string(style)));
             properties.push(format!("volume: {}", format_number(volume)));
         }
+        properties.extend(monitor_blocks[index].iter().cloned());
         scene_targets.push((data.is_stage, data.rake_name.clone(), properties));
     }
 
@@ -1475,6 +1504,82 @@ pub fn decompile_project(project: &Value, assets: &HashMap<String, Vec<u8>>) -> 
         contents: serde_json::to_vec_pretty(&json!({"name": "decompiled", "mainScene": scene_path})).unwrap(),
     });
     Ok(Decompilation { files, scene_path, warnings })
+}
+
+/// The `monitor` blocks of each target, from the variable and list monitors of a project.
+fn decompile_monitors(
+    project: &Value,
+    decompile: &DecompileProject,
+    targets: &[DecompileTarget],
+    warnings: &mut Vec<String>,
+) -> Vec<Vec<String>> {
+    let mut blocks = vec![Vec::new(); targets.len()];
+    let mut seen = HashSet::new();
+    for monitor in project["monitors"].as_array().into_iter().flatten() {
+        let opcode = monitor["opcode"].as_str().unwrap_or_default();
+        let visible = monitor["visible"].as_bool().unwrap_or(true);
+        let list = opcode == "data_listcontents";
+        if !list && opcode != "data_variable" {
+            if visible {
+                warnings.push(format!("the monitor of `{opcode}` is not restored; only variables and lists can have monitors"));
+            }
+            continue;
+        }
+        let name = monitor["params"][if list { "LIST" } else { "VARIABLE" }].as_str().unwrap_or_default();
+        let target_index = match monitor["spriteName"].as_str() {
+            Some(sprite) => targets.iter().position(|target| !target.is_stage && target.scratch_name == sprite),
+            None => Some(0),
+        };
+        let rake = target_index.and_then(|index| {
+            let target = &targets[index];
+            let (ids, names) = match (target.is_stage, list) {
+                (true, false) => (&decompile.stage_var_ids, &decompile.stage_var_names),
+                (true, true) => (&decompile.stage_list_ids, &decompile.stage_list_names),
+                (false, false) => (&target.var_ids, &target.var_names),
+                (false, true) => (&target.list_ids, &target.list_names),
+            };
+            let key = monitor["id"].as_str().and_then(|id| ids.get(id)).or_else(|| names.get(name))?;
+            Some((index, if list { &decompile.lists[key].rake } else { &decompile.variables[key].rake }))
+        });
+        let Some((index, rake)) = rake else {
+            warnings.push(format!("the monitor of {name:?} is not restored because its variable or list does not exist"));
+            continue;
+        };
+        if !seen.insert((index, rake.clone())) {
+            continue;
+        }
+        let number = |key: &str| monitor[key].as_f64();
+        let mut properties = Vec::new();
+        let position = number("x").zip(number("y")).map(|(x, y)| (x.clamp(0.0, STAGE_WIDTH), y.clamp(0.0, STAGE_HEIGHT)));
+        let size = list.then(|| {
+            let side = |key: &str, default: f64, max: f64| number(key).filter(|value| *value > 0.0).unwrap_or(default).min(max);
+            (side("width", LIST_MONITOR_SIZE.0, STAGE_WIDTH), side("height", LIST_MONITOR_SIZE.1, STAGE_HEIGHT))
+        });
+        let maximized = if list {
+            position == Some((0.0, 0.0)) && size == Some((STAGE_WIDTH, STAGE_HEIGHT))
+        } else {
+            monitor["mode"] == "large"
+        };
+        if !(list && maximized) {
+            if let Some((x, y)) = position {
+                properties.push(format!("position: ({}, {})", format_number(x), format_number(y)));
+            }
+            if let Some((width, height)) = size {
+                properties.push(format!("size: ({}, {})", format_number(width), format_number(height)));
+            }
+        }
+        if maximized {
+            properties.push("maximized: true".to_string());
+        }
+        if !visible {
+            properties.push("visible: false".to_string());
+        }
+        if monitor["mode"] == "slider" {
+            warnings.push(format!("the slider monitor of {name:?} becomes a normal monitor"));
+        }
+        blocks[index].push(format!("monitor {rake} {{ {} }}", properties.join(", ")));
+    }
+    blocks
 }
 
 /// Write a decompiled project under `directory`, creating folders as needed.

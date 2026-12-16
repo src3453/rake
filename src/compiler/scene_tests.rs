@@ -345,3 +345,174 @@ mod scene_text_tests {
         fs::remove_dir_all(&directory).unwrap();
     }
 }
+
+#[cfg(test)]
+mod scene_sprite_variable_tests {
+    use super::*;
+
+    fn scene(name: &str, files: &[(&str, &str)], targets: &str) -> Result<SceneCompilation, SceneError> {
+        let directory = std::env::temp_dir().join(format!("rake-sprite-variables-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        for (path, contents) in files {
+            fs::write(directory.join(path), contents).unwrap();
+        }
+        fs::write(directory.join("main.rks"), format!("scene Main {{ {targets} }}")).unwrap();
+        let result = compile_scene(&directory.join("main.rks"));
+        fs::remove_dir_all(&directory).unwrap();
+        result
+    }
+
+    fn names(target: &Value, kind: &str) -> Vec<String> {
+        let mut names = target[kind]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|entry| entry[0].as_str().unwrap().to_string())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn sprites_own_their_variables_and_share_them_between_their_scripts() {
+        let compilation = scene(
+            "own",
+            &[
+                ("a.rk", "var score: int = 0\nsprite var hp: int = 1\nsprite var path: Array<int> = []"),
+                ("b.rk", "sprite var hp: int = 1\nevent Scratch.Events.cloneStart { hp += 1 }"),
+                ("c.rk", "sprite var hp: int = 5"),
+            ],
+            "sprite A { scripts: [\"a.rk\", \"b.rk\"] } sprite B { scripts: [\"c.rk\"] }",
+        )
+        .expect("scene should compile");
+        let targets = compilation.project["targets"].as_array().unwrap();
+        assert_eq!(names(&targets[0], "variables"), vec!["score"]);
+        assert_eq!(names(&targets[1], "variables"), vec!["hp"]);
+        assert_eq!(names(&targets[1], "lists"), vec!["path"]);
+        assert_eq!(names(&targets[2], "variables"), vec!["hp"]);
+        for target in &targets[1..] {
+            let id = target["variables"].as_object().unwrap().keys().next().unwrap();
+            for block in target["blocks"].as_object().unwrap().values() {
+                if block["fields"]["VARIABLE"][0] == "hp" {
+                    assert_eq!(block["fields"]["VARIABLE"][1], json!(id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_stage_declarations_and_name_clashes() {
+        let error = scene("stage", &[("s.rk", "var a: int = 0\n  sprite var b: int = 0")], "stage { scripts: [\"s.rk\"] }")
+            .err()
+            .unwrap();
+        assert!(error.file.ends_with("s.rk"));
+        assert!(error.message.starts_with("2:3: ") && error.message.contains("Stage script"), "{}", error.message);
+
+        let error = scene(
+            "shared",
+            &[("s.rk", "var hp: int = 0"), ("p.rk", "sprite var hp: int = 0")],
+            "stage { scripts: [\"s.rk\"] } sprite P { scripts: [\"p.rk\"] }",
+        )
+        .err()
+        .unwrap();
+        assert!(error.message.contains("same name as a Stage variable"), "{}", error.message);
+
+        // A local in another script must not overwrite the sprite's variable.
+        for scripts in ["\"p.rk\", \"q.rk\"", "\"q.rk\", \"p.rk\""] {
+            let error = scene(
+                "local",
+                &[("p.rk", "sprite var hp: int = 0"), ("q.rk", "event Scratch.Events.cloneStart { var hp: int = 0 }")],
+                &format!("sprite P {{ scripts: [{scripts}] }}"),
+            )
+            .err()
+            .unwrap();
+            assert!(error.message.contains("rename one of them"), "{}", error.message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod scene_monitor_tests {
+    use super::*;
+
+    fn scene(name: &str, targets: &str) -> Result<SceneCompilation, SceneError> {
+        let directory = std::env::temp_dir().join(format!("rake-monitors-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("s.rk"), "var score: int = 0\nvar items: Array<int> = []").unwrap();
+        fs::write(directory.join("p.rk"), "sprite var hp: int = 3\nsprite var path: Array<int> = []").unwrap();
+        fs::write(directory.join("main.rks"), format!("scene Main {{\n{targets}\n}}")).unwrap();
+        let result = compile_scene(&directory.join("main.rks"));
+        fs::remove_dir_all(&directory).unwrap();
+        result
+    }
+
+    #[test]
+    fn monitors_set_position_size_visibility_and_maximized_display() {
+        let compilation = scene(
+            "all",
+            "stage { scripts: [\"s.rk\"] monitor score { position: (12, 30.5), maximized: true } monitor items { position: (200, 40) size: (150, 250) visible: false } }
+             sprite P { monitor hp {} monitor path { maximized: true } scripts: [\"p.rk\"] }",
+        )
+        .expect("scene should compile");
+        let monitors = compilation.project["monitors"].as_array().unwrap();
+        assert_eq!(monitors.len(), 4);
+        let stage = &compilation.project["targets"][0];
+        let sprite = &compilation.project["targets"][1];
+        for (monitor, entries, key) in [
+            (&monitors[0], &stage["variables"], "VARIABLE"),
+            (&monitors[1], &stage["lists"], "LIST"),
+            (&monitors[2], &sprite["variables"], "VARIABLE"),
+            (&monitors[3], &sprite["lists"], "LIST"),
+        ] {
+            assert_eq!(entries[monitor["id"].as_str().unwrap()][0], monitor["params"][key]);
+        }
+        let state = |index: usize| {
+            let monitor = &monitors[index];
+            json!([monitor["mode"], monitor["x"], monitor["y"], monitor["width"], monitor["height"], monitor["visible"], monitor["spriteName"]])
+        };
+        assert_eq!(state(0), json!(["large", 12, 30.5, 0, 0, true, null]));
+        assert_eq!(state(1), json!(["list", 200, 40, 150, 250, false, null]));
+        // Without a position the monitor goes to the first free place, here beside `score`.
+        assert_eq!(state(2), json!(["default", 5, 5, 0, 0, true, "P"]));
+        assert_eq!(state(3), json!(["list", 0, 0, 480, 360, true, "P"]));
+    }
+
+    #[test]
+    fn monitors_without_a_position_do_not_overlap() {
+        let occupied = [MonitorRect { x: 5.0, y: 5.0, width: 100.0, height: 22.0 }];
+        assert_eq!(free_monitor_position(&occupied, 100.0, 22.0), (5.0, 32.0));
+        let column = [MonitorRect { x: 0.0, y: 0.0, width: 100.0, height: 360.0 }];
+        assert_eq!(free_monitor_position(&column, 100.0, 22.0), (110.0, 5.0));
+        let full = [MonitorRect { x: 0.0, y: 0.0, width: 480.0, height: 360.0 }];
+        assert_eq!(free_monitor_position(&full, 100.0, 22.0), (5.0, 5.0));
+    }
+
+    #[test]
+    fn rejects_invalid_monitors_at_their_source_position() {
+        for (body, expected) in [
+            ("monitor a { position: (481, 0) }", "2:23: a monitor's `position`"),
+            ("monitor a { size: (0, 10) }", "greater than 0"),
+            ("monitor a { size: 5 }", "`size` expects a tuple (width, height)"),
+            ("monitor a { mode: 1 }", "unknown property `mode` for a monitor"),
+            ("monitor a {} monitor a {}", "monitor \"a\" is already declared"),
+            ("monitor a { monitor b {} }", "expected \":\""),
+        ] {
+            let error = parse_scene(&format!("scene A {{ stage {{\n{body} }} }}"), None).unwrap_err();
+            assert!(error.contains(expected), "{body}: {error}");
+        }
+        for (targets, expected) in [
+            ("stage { scripts: [\"s.rk\"]\nmonitor nope {} }", "3:9: the stage has no variable or list \"nope\""),
+            ("stage { scripts: [\"s.rk\"] } sprite P { monitor score {} }", "move the monitor to the `stage` block"),
+            ("stage { monitor hp {} } sprite P { scripts: [\"p.rk\"] }", "it belongs to sprite \"P\""),
+            ("stage { scripts: [\"s.rk\"] monitor score { size: (10, 10) } }", "`size` applies only to list monitors"),
+            ("stage { scripts: [\"s.rk\"] monitor items { maximized: true, size: (10, 10) } }", "`size` has no effect"),
+            ("stage { scripts: [\"s.rk\"] monitor items { maximized: true, position: (10, 10) } }", "`position` has no effect"),
+        ] {
+            let error = scene("errors", targets).err().unwrap();
+            assert!(error.file.ends_with("main.rks"));
+            assert!(error.message.contains(expected), "{targets}: {}", error.message);
+        }
+    }
+}

@@ -92,6 +92,22 @@ pub enum SceneCostumeSelector {
     Name(String),
 }
 
+/// The initial state of one variable or list monitor, declared in the target that owns it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneMonitor {
+    pub name: String,
+    pub span: SceneSpan,
+    /// Top-left corner in pixels from the Stage's top-left corner; placed automatically when omitted.
+    pub position: Option<(f64, f64)>,
+    position_span: SceneSpan,
+    /// Width and height of a list monitor.
+    pub size: Option<(f64, f64)>,
+    size_span: SceneSpan,
+    pub visible: bool,
+    /// A large readout for a variable, or the whole Stage for a list.
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneStage {
     pub span: SceneSpan,
@@ -101,6 +117,7 @@ pub struct SceneStage {
     pub scripts: Vec<ScenePath>,
     pub volume: f64,
     pub tempo: f64,
+    pub monitors: Vec<SceneMonitor>,
 }
 
 impl Default for SceneStage {
@@ -113,6 +130,7 @@ impl Default for SceneStage {
             scripts: Vec::new(),
             volume: 100.0,
             tempo: 60.0,
+            monitors: Vec::new(),
         }
     }
 }
@@ -134,6 +152,7 @@ pub struct SceneSprite {
     pub draggable: bool,
     pub rotation_style: String,
     pub volume: f64,
+    pub monitors: Vec<SceneMonitor>,
 }
 
 /// A parsed and validated scene declaration.
@@ -206,7 +225,21 @@ pub fn scene_property_descriptions() -> &'static [ScenePropertyDescription] {
     PROPERTIES
 }
 
-pub const SCENE_KEYWORDS: &[&str] = &["scene", "stage", "sprite", "true", "false"];
+/// Documentation for every property of a `monitor` block, shared with the language server.
+pub fn scene_monitor_property_descriptions() -> &'static [ScenePropertyDescription] {
+    const PROPERTIES: &[ScenePropertyDescription] = &[
+        ScenePropertyDescription { name: "position", stage: true, sprite: true, detail: "position: (x, y)", documentation: "The monitor's top-left corner in pixels from the Stage's top-left corner: x from 0 to 480, y from 0 to 360 (downward). Unlike a Sprite's position, the origin is not the center. Monitors without a position are stacked from the top left." },
+        ScenePropertyDescription { name: "size", stage: true, sprite: true, detail: "size: (width, height)", documentation: "Width and height of a list or array monitor in pixels, at most 480 by 360. Defaults to `(100, 200)`. Scratch sizes variable monitors itself, so they do not accept this property." },
+        ScenePropertyDescription { name: "visible", stage: true, sprite: true, detail: "visible: true", documentation: "Whether the monitor is initially shown. A hidden monitor keeps its layout for when a script shows it." },
+        ScenePropertyDescription { name: "maximized", stage: true, sprite: true, detail: "maximized: false", documentation: "Show a variable as Scratch's large readout (the value without its name), or make a list cover the whole Stage. A maximized list accepts neither `position` nor `size`." },
+    ];
+    PROPERTIES
+}
+
+pub const SCENE_KEYWORDS: &[&str] = &["scene", "stage", "sprite", "monitor", "true", "false"];
+const STAGE_WIDTH: f64 = 480.0;
+const STAGE_HEIGHT: f64 = 360.0;
+const LIST_MONITOR_SIZE: (f64, f64) = (100.0, 200.0);
 const ROTATION_STYLES: &[&str] = &["all around", "left-right", "don't rotate"];
 const COSTUME_EXTENSIONS: &[&str] = &["svg", "png", "jpg", "jpeg", "gif", "bmp"];
 const SOUND_EXTENSIONS: &[&str] = &["wav", "mp3"];
@@ -331,8 +364,9 @@ impl SceneParser {
                 if document.has_stage {
                     return Err(diagnostic(&token, "a scene can declare only one `stage` block"));
                 }
-                let properties = self.parse_properties()?;
+                let (properties, monitors) = self.parse_target_body()?;
                 document.stage = build_stage(SceneSpan::of(&token), properties)?;
+                document.stage.monitors = monitors;
                 document.has_stage = true;
             } else if self.keyword("sprite") {
                 self.advance();
@@ -343,8 +377,10 @@ impl SceneParser {
                 if document.sprites.iter().any(|sprite| sprite.name == name.text) {
                     return Err(diagnostic(&name, format!("sprite {:?} is already declared in this scene", name.text)));
                 }
-                let properties = self.parse_properties()?;
-                document.sprites.push(build_sprite(&name, properties)?);
+                let (properties, monitors) = self.parse_target_body()?;
+                let mut sprite = build_sprite(&name, properties)?;
+                sprite.monitors = monitors;
+                document.sprites.push(sprite);
             } else if self.keyword("scene") {
                 return Err(diagnostic(&token, "a scene file must declare exactly one scene"));
             } else {
@@ -367,12 +403,30 @@ impl SceneParser {
         Ok(document)
     }
 
-    fn parse_properties(&mut self) -> Result<Vec<SceneProperty>, String> {
+    /// The body of a `stage` or `sprite` block: properties and `monitor` blocks in any order.
+    fn parse_target_body(&mut self) -> Result<(Vec<SceneProperty>, Vec<SceneMonitor>), String> {
+        let mut monitors: Vec<SceneMonitor> = Vec::new();
+        let properties = self.parse_properties(Some(&mut monitors))?;
+        Ok((properties, monitors))
+    }
+
+    /// Parse `{ name: value ... }`. `monitor` blocks are allowed only when `monitors` collects them.
+    fn parse_properties(&mut self, mut monitors: Option<&mut Vec<SceneMonitor>>) -> Result<Vec<SceneProperty>, String> {
         self.expect_symbol("{")?;
         let mut properties: Vec<SceneProperty> = Vec::new();
         loop {
             if self.eat_symbol("}") {
                 return Ok(properties);
+            }
+            if let Some(monitors) = monitors.as_deref_mut().filter(|_| self.keyword("monitor")) {
+                self.advance();
+                let name = self.expect_identifier("the name of a variable or list")?;
+                if monitors.iter().any(|monitor| monitor.name == name.text) {
+                    return Err(diagnostic(&name, format!("monitor {:?} is already declared in this block", name.text)));
+                }
+                let properties = self.parse_properties(None)?;
+                monitors.push(build_monitor(&name, properties)?);
+                continue;
             }
             let name = self.expect_identifier("a property name or \"}\"")?;
             if properties.iter().any(|property| property.name == name.text) {
@@ -578,6 +632,58 @@ fn unknown_property(property: &SceneProperty, stage: bool) -> String {
     property.span.diagnostic(format!("unknown property `{}` for {owner}; expected one of: {allowed}", property.name))
 }
 
+fn pair_from(node: &SceneValueNode, property: &str, form: &str) -> Result<(f64, f64), String> {
+    match &node.value {
+        SceneValue::Tuple(items) if items.len() == 2 => Ok((expect_number(&items[0], property)?, expect_number(&items[1], property)?)),
+        _ => Err(node.span.diagnostic(format!("`{property}` expects a tuple {form}"))),
+    }
+}
+
+fn build_monitor(name: &Token, properties: Vec<SceneProperty>) -> Result<SceneMonitor, String> {
+    let mut monitor = SceneMonitor {
+        name: name.text.clone(),
+        span: SceneSpan::of(name),
+        position: None,
+        position_span: SceneSpan::default(),
+        size: None,
+        size_span: SceneSpan::default(),
+        visible: true,
+        maximized: false,
+    };
+    for property in &properties {
+        let value = &property.value;
+        match property.name.as_str() {
+            "position" => {
+                let (x, y) = pair_from(value, "position", "(x, y)")?;
+                if !(0.0..=STAGE_WIDTH).contains(&x) || !(0.0..=STAGE_HEIGHT).contains(&y) {
+                    return Err(value.span.diagnostic("a monitor's `position` is measured from the Stage's top-left corner; x must be between 0 and 480 and y between 0 and 360"));
+                }
+                monitor.position = Some((x, y));
+                monitor.position_span = property.span;
+            }
+            "size" => {
+                let (width, height) = pair_from(value, "size", "(width, height)")?;
+                if width <= 0.0 || width > STAGE_WIDTH || height <= 0.0 || height > STAGE_HEIGHT {
+                    return Err(value.span.diagnostic("a monitor's `size` must be greater than 0 and at most (480, 360)"));
+                }
+                monitor.size = Some((width, height));
+                monitor.size_span = property.span;
+            }
+            "visible" => monitor.visible = expect_bool(value, "visible")?,
+            "maximized" => monitor.maximized = expect_bool(value, "maximized")?,
+            _ => {
+                let allowed = scene_monitor_property_descriptions()
+                    .iter()
+                    .map(|description| description.name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(property.span.diagnostic(format!("unknown property `{}` for a monitor; expected one of: {allowed}", property.name)));
+            }
+        }
+    }
+    Ok(monitor)
+}
+
 fn build_stage(span: SceneSpan, properties: Vec<SceneProperty>) -> Result<SceneStage, String> {
     let mut stage = SceneStage { span, ..SceneStage::default() };
     stage.backdrops = single_or_list(&properties, "backdrop", "backdrops")?;
@@ -614,6 +720,7 @@ fn build_sprite(name: &Token, properties: Vec<SceneProperty>) -> Result<SceneSpr
         draggable: false,
         rotation_style: "all around".to_string(),
         volume: 100.0,
+        monitors: Vec::new(),
     };
     let mut current = None;
     for property in &properties {
@@ -700,7 +807,9 @@ const SPRITE_ONLY_OPCODES: &[&str] = &[
 ];
 
 fn sprite_only_opcode(opcode: &str) -> bool {
-    opcode.starts_with("motion_") || SPRITE_ONLY_OPCODES.contains(&opcode)
+    opcode.starts_with("motion_")
+        || SPRITE_ONLY_OPCODES.contains(&opcode)
+        || GENERATED_SPRITE_ONLY_OPCODES.contains(&opcode)
 }
 
 struct AssetStore {
@@ -841,6 +950,10 @@ struct TargetBuild {
     variables: VariableTable,
     /// Sprite-local lists for local Rake arrays.
     lists: VariableTable,
+    /// Names declared with `sprite`, which every script of the sprite shares.
+    sprite_names: std::collections::HashSet<String>,
+    /// Names of variables local to functions, events, and blocks.
+    local_names: std::collections::HashSet<String>,
     blocks: Map<String, Value>,
     procedures: HashMap<String, PathBuf>,
     /// Library custom blocks already emitted on this target: proccode -> module.
@@ -902,6 +1015,171 @@ fn blocks_in_scripts(blocks: &Map<String, Value>, roots: &std::collections::Hash
     members
 }
 
+/// A variable or list that a `monitor` block can name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SceneMonitorCandidate {
+    pub name: String,
+    pub list: bool,
+    /// Whether the variable belongs to the target running the script instead of the Stage.
+    pub target_owned: bool,
+}
+
+/// The variables and lists that the script at `script_path` creates, for editor features.
+/// Empty when the script does not compile.
+pub fn scene_monitor_candidates(script_path: &Path, runtime: Runtime) -> Vec<SceneMonitorCandidate> {
+    let Ok(source) = fs::read_to_string(script_path) else {
+        return Vec::new();
+    };
+    let root = find_project_root(script_path);
+    let context = ModuleContext { entry_path: script_path, root: &root, sources: &FileSystemSources };
+    let Ok(unit) = compile_unit_in(&source, Some(&context), false, runtime) else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    for (entries, list, target_owned) in [
+        (&unit.stage_variables, false, false),
+        (&unit.stage_lists, true, false),
+        (&unit.target_variables, false, true),
+        (&unit.target_lists, true, true),
+    ] {
+        for entry in entries.values() {
+            let name = entry[0].as_str().unwrap_or_default().to_string();
+            if !name.starts_with("__rake_") {
+                candidates.push(SceneMonitorCandidate { name, list, target_owned });
+            }
+        }
+    }
+    candidates
+}
+
+/// One target's monitors with the variables and lists they can name.
+struct MonitorOwner<'a> {
+    /// `None` for the Stage.
+    sprite: Option<&'a str>,
+    monitors: &'a [SceneMonitor],
+    variables: &'a VariableTable,
+    lists: &'a VariableTable,
+}
+
+impl MonitorOwner<'_> {
+    fn owns(&self, name: &str) -> bool {
+        !name.starts_with("__rake_") && (self.variables.by_name.contains_key(name) || self.lists.by_name.contains_key(name))
+    }
+
+    /// The variable ID of `monitor` and whether it is a list.
+    fn resolve(&self, monitor: &SceneMonitor, owners: &[MonitorOwner]) -> Result<(String, bool), String> {
+        let name = &monitor.name;
+        let owner = self.sprite.map_or("the stage".to_string(), |sprite| format!("sprite {sprite:?}"));
+        if !self.owns(name) {
+            // Name the block the monitor belongs in when another target owns the variable.
+            let hint = match owners.iter().find(|other| other.owns(name)) {
+                Some(MonitorOwner { sprite: None, .. }) => "; it is shared by the whole project, so move the monitor to the `stage` block".to_string(),
+                Some(MonitorOwner { sprite: Some(sprite), .. }) => format!("; it belongs to sprite {sprite:?}, so move the monitor to that block"),
+                None => "; no script in this scene declares it".to_string(),
+            };
+            return Err(monitor.span.diagnostic(format!("{owner} has no variable or list {name:?} to monitor{hint}")));
+        }
+        let (id, list) = match (self.variables.by_name.get(name), self.lists.by_name.get(name)) {
+            (Some(_), Some(_)) => {
+                return Err(monitor.span.diagnostic(format!("{owner} has both a variable and a list named {name:?}; rename one of them")));
+            }
+            (Some(id), None) => (id, false),
+            (None, Some(id)) => (id, true),
+            (None, None) => unreachable!("the owner has the variable or list"),
+        };
+        if monitor.size.is_some() && !list {
+            return Err(monitor.size_span.diagnostic(format!("`size` applies only to list monitors, but {name:?} is a variable; use `maximized: true` for a large readout")));
+        }
+        if list && monitor.maximized {
+            for (set, span, property) in [
+                (monitor.position.is_some(), monitor.position_span, "position"),
+                (monitor.size.is_some(), monitor.size_span, "size"),
+            ] {
+                if set {
+                    return Err(span.diagnostic(format!("a maximized list covers the whole Stage, so `{property}` has no effect; remove it or `maximized`")));
+                }
+            }
+        }
+        Ok((id.clone(), list))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MonitorRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// The first free place for a monitor, going down from the top left and then right.
+fn free_monitor_position(occupied: &[MonitorRect], width: f64, height: f64) -> (f64, f64) {
+    const GAP: f64 = 5.0;
+    let mut x = GAP;
+    while x + width <= STAGE_WIDTH {
+        let mut y = GAP;
+        while y + height <= STAGE_HEIGHT {
+            let blocking = occupied.iter().find(|rect| {
+                x < rect.x + rect.width && rect.x < x + width && y < rect.y + rect.height && rect.y < y + height
+            });
+            match blocking {
+                Some(rect) => y = rect.y + rect.height + GAP,
+                None => return (x, y),
+            }
+        }
+        x += LIST_MONITOR_SIZE.0 + GAP;
+    }
+    (GAP, GAP)
+}
+
+/// Serialize every declared monitor as Scratch's `monitors` entries.
+fn scene_monitors(owners: &[MonitorOwner]) -> Result<Vec<Value>, String> {
+    let mut resolved = Vec::new();
+    for owner in owners {
+        for monitor in owner.monitors {
+            let (id, list) = owner.resolve(monitor, owners)?;
+            // Scratch sizes variable monitors to their text; these are close estimates for the layout.
+            let (width, height) = match (list, monitor.maximized) {
+                (true, true) => (STAGE_WIDTH, STAGE_HEIGHT),
+                (true, false) => monitor.size.unwrap_or(LIST_MONITOR_SIZE),
+                (false, true) => (100.0, 32.0),
+                (false, false) => (100.0, 22.0),
+            };
+            resolved.push((owner.sprite, monitor, id, list, width, height));
+        }
+    }
+    let mut occupied = resolved
+        .iter()
+        .filter_map(|(_, monitor, _, _, width, height)| monitor.position.map(|(x, y)| MonitorRect { x, y, width: *width, height: *height }))
+        .collect::<Vec<_>>();
+    let mut monitors = Vec::new();
+    for (sprite, monitor, id, list, width, height) in resolved {
+        let (x, y) = if list && monitor.maximized {
+            (0.0, 0.0)
+        } else {
+            monitor.position.unwrap_or_else(|| {
+                let (x, y) = free_monitor_position(&occupied, width, height);
+                occupied.push(MonitorRect { x, y, width, height });
+                (x, y)
+            })
+        };
+        let (x, y, visible) = (scene_number(x), scene_number(y), monitor.visible);
+        monitors.push(if list {
+            json!({
+                "id": id, "mode": "list", "opcode": "data_listcontents", "params": {"LIST": monitor.name}, "spriteName": sprite,
+                "value": [], "width": scene_number(width), "height": scene_number(height), "x": x, "y": y, "visible": visible
+            })
+        } else {
+            json!({
+                "id": id, "mode": if monitor.maximized { "large" } else { "default" }, "opcode": "data_variable",
+                "params": {"VARIABLE": monitor.name}, "spriteName": sprite, "value": 0, "width": 0, "height": 0, "x": x, "y": y,
+                "visible": visible, "sliderMin": 0, "sliderMax": 100, "isDiscrete": true
+            })
+        });
+    }
+    Ok(monitors)
+}
+
 /// Compile a `.rks` scene file and every `.rk` script it references into one Scratch project.
 pub fn compile_scene(scene_path: &Path) -> Result<SceneCompilation, SceneError> {
     compile_scene_for_runtime(scene_path, None)
@@ -912,7 +1190,12 @@ pub fn compile_scene_for_runtime(scene_path: &Path, runtime_override: Option<Run
         file: scene_path.to_path_buf(),
         message: format!("1:1: cannot read {}: {error}", scene_path.display()),
     })?;
-    let mut scene = parse_scene(&source, Some(scene_path)).map_err(|message| SceneError {
+    compile_scene_source(&source, scene_path, runtime_override)
+}
+
+/// Compile scene text that stands for the file at `scene_path`, such as an unsaved editor buffer.
+pub fn compile_scene_source(source: &str, scene_path: &Path, runtime_override: Option<Runtime>) -> Result<SceneCompilation, SceneError> {
+    let mut scene = parse_scene(source, Some(scene_path)).map_err(|message| SceneError {
         file: scene_path.to_path_buf(),
         message,
     })?;
@@ -954,6 +1237,23 @@ pub fn compile_scene_for_runtime(scene_path: &Path, runtime_override: Option<Run
                     file: script_path.clone(),
                     message: "1:1: Text.isUpper, Text.isLower, Text.codeAt, and Text.equalsExact read letter case by switching costumes, which a Stage script cannot do without triggering backdrop events; call them from a sprite script".to_string(),
                 });
+            }
+            if let Some(token) = unit.first_sprite_declaration.as_ref().filter(|_| is_stage) {
+                return Err(SceneError {
+                    file: script_path.clone(),
+                    message: diagnostic(
+                        token,
+                        "`sprite` variables belong to one sprite and cannot be declared in a Stage script; remove `sprite`",
+                    ),
+                });
+            }
+            for entry in unit.target_variables.values().chain(unit.target_lists.values()) {
+                let name = entry[0].as_str().unwrap_or_default();
+                if unit.sprite_names.contains(name) {
+                    build.sprite_names.insert(name.to_string());
+                } else {
+                    build.local_names.insert(name.to_string());
+                }
             }
             let duplicate_definitions = duplicate_library_definitions(&unit, &mut build.library_procedures);
             let shared_blocks = blocks_in_scripts(&unit.blocks, &duplicate_definitions);
@@ -1027,6 +1327,17 @@ pub fn compile_scene_for_runtime(scene_path: &Path, runtime_override: Option<Run
     }
 
     for (sprite, build) in scene.sprites.iter().zip(builds.iter_mut().skip(1)) {
+        // Names are unique within one script, so an overlap comes from two scripts. Sharing
+        // the variable would let the local overwrite the sprite's value.
+        if let Some(name) = build.sprite_names.intersection(&build.local_names).min() {
+            return Err(SceneError {
+                file: scene_path.to_path_buf(),
+                message: sprite.span.diagnostic(format!(
+                    "sprite {:?} declares {name:?} with `sprite`, but another of its scripts uses the same name for a local variable; rename one of them",
+                    sprite.name
+                )),
+            });
+        }
         let mut renamed: HashMap<String, String> = HashMap::new();
         for (local, stage, kind) in [
             (&mut build.variables, &stage_variables, "variable"),
@@ -1068,6 +1379,15 @@ pub fn compile_scene_for_runtime(scene_path: &Path, runtime_override: Option<Run
             }
         }
     }
+
+    let mut owners = vec![MonitorOwner { sprite: None, monitors: &scene.stage.monitors, variables: &stage_variables, lists: &stage_lists }];
+    owners.extend(scene.sprites.iter().zip(builds.iter().skip(1)).map(|(sprite, build)| MonitorOwner {
+        sprite: Some(&sprite.name),
+        monitors: &sprite.monitors,
+        variables: &build.variables,
+        lists: &build.lists,
+    }));
+    let monitors = scene_monitors(&owners).map_err(|message| SceneError { file: scene_path.to_path_buf(), message })?;
 
     let mut store = AssetStore { files: Vec::new() };
     let mut builds = builds.into_iter();
@@ -1140,8 +1460,10 @@ pub fn compile_scene_for_runtime(scene_path: &Path, runtime_override: Option<Run
         }));
     }
 
+    let mut project = project_document(targets);
+    project["monitors"] = json!(monitors);
     Ok(SceneCompilation {
-        project: project_document(targets),
+        project,
         assets: store.files,
         block_count,
         scene,
@@ -1318,6 +1640,16 @@ pub fn scene_document_json(scene: &SceneDocument) -> Value {
             "resolution": asset.resolution
         })
     };
+    let monitors = |monitors: &[SceneMonitor]| {
+        monitors
+            .iter()
+            .map(|monitor| json!({
+                "name": monitor.name, "position": monitor.position.map(|(x, y)| json!([x, y])),
+                "size": monitor.size.map(|(width, height)| json!([width, height])),
+                "visible": monitor.visible, "maximized": monitor.maximized
+            }))
+            .collect::<Vec<_>>()
+    };
     let paths = |paths: &[ScenePath]| paths.iter().map(|path| json!(path.path)).collect::<Vec<_>>();
     json!({
         "name": scene.name,
@@ -1329,7 +1661,8 @@ pub fn scene_document_json(scene: &SceneDocument) -> Value {
             "sounds": scene.stage.sounds.iter().map(asset).collect::<Vec<_>>(),
             "scripts": paths(&scene.stage.scripts),
             "volume": scene.stage.volume,
-            "tempo": scene.stage.tempo
+            "tempo": scene.stage.tempo,
+            "monitors": monitors(&scene.stage.monitors)
         },
         "sprites": scene.sprites.iter().map(|sprite| json!({
             "name": sprite.name,
@@ -1339,7 +1672,8 @@ pub fn scene_document_json(scene: &SceneDocument) -> Value {
             "scripts": paths(&sprite.scripts),
             "x": sprite.x, "y": sprite.y, "size": sprite.size, "direction": sprite.direction,
             "visible": sprite.visible, "layer": sprite.layer, "draggable": sprite.draggable,
-            "rotationStyle": sprite.rotation_style, "volume": sprite.volume
+            "rotationStyle": sprite.rotation_style, "volume": sprite.volume,
+            "monitors": monitors(&sprite.monitors)
         })).collect::<Vec<_>>()
     })
 }

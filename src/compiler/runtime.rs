@@ -23,12 +23,14 @@ impl Runtime {
     }
 
     fn supports_extension(self, extension: &str) -> bool {
-        match self {
-            // These two extension IDs are part of both runtimes' Scratch-compatible block set.
-            // Keep the profiles separate so runtime-specific blocks can be added deliberately.
-            Self::Scratch => matches!(extension, "pen" | "music"),
+        if !EXTENSION_IDS.contains(&extension) {
             // TurboWarp custom extensions need URL metadata and are intentionally not implied here.
-            Self::TurboWarp => matches!(extension, "pen" | "music"),
+            return false;
+        }
+        match self {
+            // The extensions that ship with Scratch are part of both runtimes' block set.
+            Self::Scratch => !TURBOWARP_ONLY_EXTENSIONS.contains(&extension),
+            Self::TurboWarp => true,
         }
     }
 }

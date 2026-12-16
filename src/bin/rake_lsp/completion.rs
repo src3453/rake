@@ -1,11 +1,31 @@
+/// The namespace that holds `event`: `Scratch.Events` or `Scratch.Extension.<Name>`.
+fn event_namespace(event: &rake::BuiltinEventDescription) -> &str {
+    event.name.rsplit_once('.').map_or("", |(namespace, _)| namespace)
+}
+
 fn event_insert_text(name: &str, event: &rake::BuiltinEventDescription) -> String {
     let selector = match event.member {
-        "keyPressed" => Some("${1:space}"),
-        "backdropSwitchedTo" => Some("${1:backdrop1}"),
-        _ => None,
+        "keyPressed" => Some("\"${1:space}\"".to_string()),
+        "backdropSwitchedTo" => Some("\"${1:backdrop1}\"".to_string()),
+        _ if event.parameters.is_empty() => None,
+        _ => Some(
+            event
+                .parameters
+                .iter()
+                .enumerate()
+                .map(|(index, (parameter, kind))| {
+                    if *kind == "number" {
+                        format!("${{{}:{parameter}}}", index + 1)
+                    } else {
+                        format!("\"${{{}:{parameter}}}\"", index + 1)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
     };
     match selector {
-        Some(selector) => format!("{name}(\"{selector}\") {{\n\t$0\n}}"),
+        Some(selector) => format!("{name}({selector}) {{\n\t$0\n}}"),
         None => format!("{name} {{\n\t$0\n}}"),
     }
 }
@@ -50,6 +70,13 @@ fn completion_items(document: Option<&Document>, params: &Value) -> Vec<Value> {
     if let Some(items) = document.and_then(|document| library_path_completion_items(document, position)) {
         return items;
     }
+    if let Some(items) = document.and_then(|document| string_completion_items(document, position)) {
+        return items;
+    }
+    // A closing quote also triggers completion; nothing should pop up after it.
+    if params["context"]["triggerCharacter"] == "\"" {
+        return Vec::new();
+    }
     let tokens = source_tokens(source).unwrap_or_default();
     let occurrences = document.map(analyze_document).unwrap_or_default();
     let prefix = prefix_at(source, position);
@@ -90,10 +117,10 @@ fn completion_items(document: Option<&Document>, params: &Value) -> Vec<Value> {
             }
             return Vec::new();
         }
-        if resolved_namespace == "Scratch.Events" {
+        if builtin_event_descriptions().iter().any(|event| event_namespace(event) == resolved_namespace) {
             return builtin_event_descriptions()
                 .iter()
-                .filter(|event| event.member.starts_with(&prefix))
+                .filter(|event| event_namespace(event) == resolved_namespace && event.member.starts_with(&prefix))
                 .map(|event| {
                     let insert_text = event_insert_text(event.member, event);
                     json!({
@@ -118,16 +145,18 @@ fn completion_items(document: Option<&Document>, params: &Value) -> Vec<Value> {
                 names.push(event.member.to_string());
             }
             for (local, target) in source_imported_names(&tokens) {
-                if target == "Scratch.Events" && local.is_empty() {
+                if target == event_namespace(event) && local.is_empty() {
                     names.push(event.member.to_string());
-                } else if target == "Scratch.Events" {
+                } else if target == event_namespace(event) {
                     names.push(format!("{local}.{}", event.member));
                 } else if target == event.name {
                     names.push(local);
                 }
             }
-            if resolved_namespace_alias(&tokens, "Events").as_deref() == Some("Scratch.Events") {
-                names.push(format!("Events.{}", event.member));
+            let namespace = event_namespace(event);
+            let short = namespace.rsplit('.').next().unwrap_or(namespace);
+            if resolved_namespace_alias(&tokens, short).as_deref() == Some(namespace) {
+                names.push(format!("{short}.{}", event.member));
             }
             for name in names {
                 if !name.starts_with(&prefix) || !seen.insert(name.clone()) {
@@ -231,11 +260,11 @@ fn completion_items(document: Option<&Document>, params: &Value) -> Vec<Value> {
             .filter(|block| block.namespace == namespace && block.member.starts_with(&prefix))
             .map(|block| builtin_completion_item(&block, block.member, block.member))
             .collect::<Vec<_>>();
-        if namespace == "Scratch.Events" {
+        {
             items.extend(
                 builtin_event_descriptions()
                     .iter()
-                    .filter(|event| event.member.starts_with(&prefix))
+                    .filter(|event| event_namespace(event) == namespace && event.member.starts_with(&prefix))
                     .map(|event| {
                         json!({
                             "label": event.member,
@@ -366,6 +395,7 @@ fn completion_items(document: Option<&Document>, params: &Value) -> Vec<Value> {
         &[
             ("var", 14, "Mutable variable declaration"),
             ("const", 14, "Constant declaration"),
+            ("sprite", 14, "Declare a variable for this sprite only: sprite var name = value"),
             ("Text", 9, "Built-in exact text functions (case-sensitive comparison, ASCII codes)"),
             ("class", 14, "Class declaration"),
             ("enum", 14, "Compile-time enumeration declaration"),

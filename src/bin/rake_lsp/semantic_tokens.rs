@@ -87,6 +87,15 @@ fn semantic_token_data_with(source: &str, occurrences: Vec<SymbolOccurrence>) ->
             {
                 Some(types["keyword"])
             }
+            // `sprite` is a keyword only in `sprite var` and `sprite const`.
+            SourceTokenKind::Identifier
+                if token.text == "sprite"
+                    && tokens
+                        .get(token_index + 1)
+                        .is_some_and(|next| matches!(next.text.as_str(), "var" | "const")) =>
+            {
+                Some(types["keyword"])
+            }
             SourceTokenKind::Identifier
                 if matches!(
                     token.text.as_str(),

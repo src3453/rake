@@ -121,6 +121,7 @@ fn builtin_blocks() -> Vec<BuiltinBlock> {
     let mut music_blocks = music_extension_blocks();
     mark_extension(&mut music_blocks, "music");
     blocks.extend(music_blocks);
+    blocks.extend(generated_extension_blocks());
     blocks.extend(control_timing_blocks());
     blocks.extend(event_blocks());
     blocks.extend(control_clone_blocks());
@@ -186,6 +187,66 @@ pub fn builtin_block_descriptions() -> Vec<BuiltinBlockDescription> {
             }
         })
         .collect()
+}
+
+/// A name that Scratch treats specially in a target menu, such as `_mouse_`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpecialTargetDescription {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// The special names accepted by the target argument at `argument` of the built-in
+/// block `name` (for example `Scratch.Motion.goTo`). Empty for any other argument.
+pub fn special_target_descriptions(
+    name: &str,
+    argument: usize,
+) -> &'static [SpecialTargetDescription] {
+    const MOUSE: SpecialTargetDescription = SpecialTargetDescription {
+        name: "_mouse_",
+        description: "The mouse pointer.",
+    };
+    let menu = builtin_block(name)
+        .and_then(|block| block.arguments.into_iter().nth(argument))
+        .and_then(|argument| argument.menu);
+    match menu.map(|menu| menu.opcode) {
+        Some("motion_goto_menu") => &[
+            SpecialTargetDescription {
+                name: "_random_",
+                description: "A random position on the Stage.",
+            },
+            MOUSE,
+        ],
+        Some("motion_pointtowards_menu") => &[
+            MOUSE,
+            SpecialTargetDescription {
+                name: "_random_",
+                description: "A random direction.",
+            },
+        ],
+        Some("sensing_touchingobjectmenu") => &[
+            MOUSE,
+            SpecialTargetDescription {
+                name: "_edge_",
+                description: "The edge of the Stage.",
+            },
+        ],
+        Some("sensing_distancetomenu") => &[MOUSE],
+        Some("control_create_clone_of_menu") => &[SpecialTargetDescription {
+            name: "_myself_",
+            description: "The sprite that runs the script.",
+        }],
+        _ => &[],
+    }
+}
+
+/// The Scratch extension ID that owns `opcode` (`pen` for `pen_penDown`).
+fn extension_for_opcode(opcode: &str) -> Option<&'static str> {
+    EXTENSION_IDS.iter().copied().find(|id| {
+        opcode
+            .strip_prefix(id)
+            .is_some_and(|rest| rest.starts_with('_'))
+    })
 }
 
 fn mark_extension(blocks: &mut [BuiltinBlock], extension: &'static str) {

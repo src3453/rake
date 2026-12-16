@@ -28,6 +28,7 @@ fn symbol_occurrence(
         namespace_symbol: false,
         scratch_list: symbol.ty == Type::ScratchList,
         private_member: symbol.visibility == Visibility::Private,
+        sprite: symbol.sprite,
         line: (token.line - 1) as u32,
         character,
         length: token.text.encode_utf16().count() as u32,
@@ -79,6 +80,16 @@ fn event_symbol_occurrence(
             "event Scratch.Events.cloneStart".to_string(),
             false,
         ),
+        EventKind::Extension { name, values } => (
+            format!("scratch-event:{}:{}", token.line, token.column),
+            name.rsplit('.').next().unwrap_or(name).to_string(),
+            if values.is_empty() {
+                format!("event {name}")
+            } else {
+                format!("event {name}({})", values.iter().map(|value| format!("{value:?}")).collect::<Vec<_>>().join(", "))
+            },
+            false,
+        ),
         EventKind::BackdropSwitchedTo(backdrop) => (
             format!("scratch-event:{}:{}", token.line, token.column),
             "backdropSwitchedTo".to_string(),
@@ -102,6 +113,7 @@ fn event_symbol_occurrence(
         namespace_symbol: false,
         scratch_list: false,
         private_member: false,
+        sprite: false,
         line: (token.line - 1) as u32,
         character,
         length: token.text.encode_utf16().count() as u32,
@@ -138,6 +150,7 @@ fn message_reference_occurrence(
         namespace_symbol: false,
         scratch_list: false,
         private_member: false,
+        sprite: false,
         line: (token.line - 1) as u32,
         character,
         length: token.text.encode_utf16().count() as u32,
@@ -175,6 +188,7 @@ fn class_symbol_occurrence(
         semantic_id: format!("class:{name}"),
         argument_id: None,
         storage: StorageClass::ObjectBinding,
+        sprite: false,
         initial_value: Value::Null,
     };
     let mut occurrence = symbol_occurrence(source, token, &symbol, declaration, false);
@@ -199,6 +213,7 @@ fn enum_symbol_occurrence(
         semantic_id: format!("enum:{name}"),
         argument_id: None,
         storage: StorageClass::ObjectBinding,
+        sprite: false,
         initial_value: Value::Null,
     };
     let mut occurrence = symbol_occurrence(source, token, &symbol, declaration, false);
@@ -241,6 +256,7 @@ fn enum_variant_occurrence(
         namespace_symbol: false,
         scratch_list: false,
         private_member: false,
+        sprite: false,
         line: (token.line - 1) as u32,
         character,
         length: token.text.encode_utf16().count() as u32,
@@ -273,6 +289,7 @@ fn namespace_symbol_occurrence(source: &str, token: &Token, path: &str) -> Symbo
         namespace_symbol: true,
         scratch_list: false,
         private_member: false,
+        sprite: false,
         line: (token.line - 1) as u32,
         character,
         length: token.text.encode_utf16().count() as u32,
@@ -310,6 +327,7 @@ fn function_symbol_occurrence(
         namespace_symbol: false,
         scratch_list: false,
         private_member: function.visibility == Visibility::Private,
+        sprite: false,
         line: (token.line - 1) as u32,
         character,
         length: token.text.encode_utf16().count() as u32,
@@ -499,6 +517,7 @@ fn collect_statement_symbols(
                         semantic_id,
                         argument_id: None,
                         storage: StorageClass::ObjectBinding,
+                        sprite: false,
                         initial_value: Value::Null,
                     };
                     output.push(field_symbol_occurrence(
@@ -536,6 +555,7 @@ fn collect_statement_symbols(
                             semantic_id: format!("{}:param:{}", function.symbol_id, argument.name),
                             argument_id: Some(argument.id.clone()),
                             storage: StorageClass::ProcedureArgument,
+                            sprite: false,
                             initial_value: Value::Null,
                         };
                         output.push(symbol_occurrence(

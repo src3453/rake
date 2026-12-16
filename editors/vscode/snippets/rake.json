@@ -9,6 +9,11 @@
     "body": "var ${1:name}: ${2:int} = ${3:0}",
     "description": "Declare a mutable variable"
   },
+  "Sprite variable declaration": {
+    "prefix": "sprite var",
+    "body": "sprite var ${1:name}: ${2:int} = ${3:0}",
+    "description": "Declare a variable for this sprite only"
+  },
   "Constant declaration": {
     "prefix": "const",
     "body": "const ${1:name}: ${2:int} = ${3:0}",
@@ -193,6 +198,37 @@
     "prefix": "usemusic",
     "body": "use Scratch.Extension.Music as Music",
     "description": "Import Scratch's Music extension blocks"
+  },
+  "Import Scratch Text2Speech extension": {
+    "prefix": "usespeech",
+    "body": "use Scratch.Extension.Text2Speech as Speech",
+    "description": "Import Scratch's Text to Speech extension blocks"
+  },
+  "Import Scratch Translate extension": {
+    "prefix": "usetranslate",
+    "body": "use Scratch.Extension.Translate as Translate",
+    "description": "Import Scratch's Translate extension blocks"
+  },
+  "Speak with the Text2Speech extension": {
+    "prefix": "speak",
+    "body": [
+      "use Scratch.Extension.Text2Speech as Speech",
+      "",
+      "Speech.setVoice(\"${1:ALTO}\")",
+      "Speech.speakAndWait(\"${2:hello}\")"
+    ],
+    "description": "Choose a voice and speak a text"
+  },
+  "Extension hat block event": {
+    "prefix": "extevent",
+    "body": [
+      "use Scratch.Extension.Microbit as Microbit",
+      "",
+      "event Microbit.whenButtonPressed(\"${1:A}\") {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Run a script when a Scratch extension hat block fires"
   },
   "Draw with the Pen extension": {
     "prefix": "pendraw",

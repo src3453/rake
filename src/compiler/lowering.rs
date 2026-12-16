@@ -43,6 +43,7 @@ impl GeneratedSymbolAllocator {
             semantic_id: symbol_id,
             argument_id: None,
             storage: StorageClass::Target,
+            sprite: false,
             initial_value: if ty.is_array() { json!([]) } else { json!(0) },
         };
         symbols.push(symbol.clone());
@@ -98,7 +99,8 @@ fn expression_reads_symbol(expression: &Expr, symbol_id: &str) -> bool {
 /// The Scratch list contents of a module-scope `const` array whose items are all
 /// literals. Such arrays are written into the project and need no runtime setup.
 fn prefilled_array_items(symbol: &Symbol, initializer: &Expr) -> Option<Value> {
-    if symbol.mutable || symbol.storage != StorageClass::Project || !symbol.ty.is_array() {
+    let module_scope = symbol.storage == StorageClass::Project || symbol.sprite;
+    if symbol.mutable || !module_scope || !symbol.ty.is_array() {
         return None;
     }
     let ExprKind::ArrayLiteral(items) = &initializer.kind else {

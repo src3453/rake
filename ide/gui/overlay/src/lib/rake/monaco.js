@@ -48,6 +48,7 @@ const registerLanguages = monaco => {
                 [/\bScratch(\.[A-Z]\w*)*/, 'namespace'],
                 [/\bText(?=\.(equalsExact|isUpper|isLower|codeAt|fromCode|toUpper|toLower)\b)/, 'namespace'],
                 [/[A-Za-z_]\w*(?=\s*!\s*\()/, 'macro'],
+                [/sprite(?=\s+(?:var|const)\b)/, 'keyword'],
                 [/[a-z_]\w*(?=\s*\()/, {cases: {'@keywords': 'keyword', '@default': 'function'}}],
                 [/[A-Z]\w*/, 'type.identifier'],
                 [/[a-z_]\w*/, {cases: {
@@ -71,6 +72,7 @@ const registerLanguages = monaco => {
                 [/\/\/.*$/, 'comment'],
                 [/\b(scene)(\s+)([A-Za-z_]\w*)/, ['keyword', '', 'namespace']],
                 [/\b(sprite)(\s+)([A-Za-z_]\w*)/, ['keyword', '', 'type.identifier']],
+                [/\b(monitor)(\s+)([A-Za-z_]\w*)/, ['keyword', '', 'variable']],
                 [/\b(stage|true|false)\b/, 'keyword'],
                 [/[A-Za-z_]\w*(?=\s*:)/, 'variable'],
                 [/"/, 'string', '@string'],

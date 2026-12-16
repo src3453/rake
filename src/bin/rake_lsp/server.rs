@@ -53,7 +53,7 @@ fn process_message<W: Write>(
                         "result": {
                             "capabilities": {
                                 "textDocumentSync": 1,
-                                "completionProvider": {"resolveProvider": false},
+                                "completionProvider": {"resolveProvider": false, "triggerCharacters": ["\""]},
                                 "semanticTokensProvider": semantic_token_capabilities(),
                                 "declarationProvider": true,
                                 "definitionProvider": true,

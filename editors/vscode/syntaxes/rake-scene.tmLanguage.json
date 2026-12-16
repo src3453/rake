@@ -57,6 +57,17 @@
           }
         },
         {
+          "match": "\\b(monitor)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.other.monitor.rake-scene"
+            },
+            "2": {
+              "name": "variable.other.monitor.rake-scene"
+            }
+          }
+        },
+        {
           "name": "keyword.other.stage.rake-scene",
           "match": "\\bstage\\b"
         }

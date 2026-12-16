@@ -675,6 +675,53 @@ mod tests {
     }
 
     #[test]
+    fn completes_and_documents_generated_extension_blocks() {
+        let source = "Scratch.Extension.Text2Speech.";
+        let items = completion_at(source, source.len());
+        let speak = items.iter().find(|item| item["label"] == "speakAndWait").unwrap();
+        assert!(speak["detail"].as_str().unwrap().contains("Scratch extension `text2speech`"));
+        assert!(items.iter().any(|item| item["label"] == "setVoice"));
+        // Menu choices are part of the documentation.
+        let voice = items.iter().find(|item| item["label"] == "setVoice").unwrap();
+        assert!(voice["detail"].as_str().unwrap().contains("ALTO, TENOR"));
+
+        let namespaces = completion_at("Scratch.Extension.", "Scratch.Extension.".len());
+        for name in ["Pen", "Music", "Text2Speech", "Translate", "Boost", "Ev3", "TurboWarp"] {
+            assert!(namespaces.iter().any(|item| item["label"] == name), "missing {name}");
+        }
+
+        let tw = completion_at("Scratch.Extension.TurboWarp.", "Scratch.Extension.TurboWarp.".len());
+        let last_key = tw.iter().find(|item| item["label"] == "getLastKeyPressed").unwrap();
+        assert!(last_key["detail"].as_str().unwrap().contains("available in turbowarp."));
+
+        let text = "Scratch.Extension.Translate.getTranslate(\"hi\", \"ja\")";
+        let hover = hover_result(&document(text), Position { line: 0, character: 30 });
+        assert!(hover["contents"]["value"].as_str().unwrap().contains("Scratch extension `translate`"));
+        assert_eq!(semantic_type_at(text, 0, 28), Some(5));
+    }
+
+    #[test]
+    fn completes_extension_hat_blocks_as_events() {
+        let completion_on_line_one = |source: &str, character: usize| {
+            let document = document(source);
+            completion_items(Some(&document), &json!({"position": {"line": 1, "character": character}}))
+        };
+        let items = completion_on_line_one("use Scratch.Extension.Microbit as Microbit\nevent Microbit.", "event Microbit.".len());
+        let button = items.iter().find(|item| item["label"] == "whenButtonPressed").unwrap();
+        assert_eq!(button["insertText"], "whenButtonPressed(\"${1:btn}\") {\n\t$0\n}");
+        assert!(button["detail"].as_str().unwrap().contains("whenButtonPressed(btn: text)"));
+        assert!(!items.iter().any(|item| item["label"] == "displayText"));
+
+        let items = completion_on_line_one("use Scratch.Extension.Ev3 as Ev3\nevent ", "event ".len());
+        let distance = items.iter().find(|item| item["label"] == "Ev3.whenDistanceLessThan").unwrap();
+        assert_eq!(distance["insertText"], "Ev3.whenDistanceLessThan(${1:distance}) {\n\t$0\n}");
+        assert!(items.iter().any(|item| item["label"] == "Scratch.Extension.Ev3.whenButtonPressed"));
+
+        let text = "use Scratch.Extension.Ev3 as Ev3\nevent Ev3.whenDistanceLessThan(5) { }";
+        assert!(rake::compile_source(text).is_ok());
+    }
+
+    #[test]
     fn macros_are_suggested_and_highlighted() {
         let source = "macro! twice (value) { value + value }\ntw";
         let completions = completion_at(source, source.len());
@@ -785,6 +832,55 @@ mod tests {
         assert_eq!(items[0]["textEdit"]["range"]["start"]["character"], json!(35));
         assert!(scene_diagnostics(&uri, text).is_empty());
         assert!(!scene_diagnostics(&uri, "scene Main { sprite P { scripts: [\"../src/none.rk\"] } }").is_empty());
+    }
+
+    #[test]
+    fn scene_monitors_are_completed_checked_and_linked_to_their_variables() {
+        let root = std::env::temp_dir().join(format!("rake-lsp-monitors-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.rk"), "var score: int = 0\nsprite var hp: int = 3\nsprite var path: Array<int> = []").unwrap();
+        let uri = path_to_uri(&root.join("main.rks"));
+        let labels = |text: &str, marker: &str| {
+            let character = (text.find(marker).unwrap() + marker.len()) as u32;
+            scene_completion_items(&uri, Some(&document(text)), &json!({"position": {"line": 0, "character": character}}))
+                .iter()
+                .map(|item| item["label"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        // The sprite's scripts come after the cursor; the Stage sees only shared variables.
+        assert_eq!(labels("scene M { sprite P { monitor  scripts: [\"a.rk\"] } }", "monitor "), vec!["hp", "path"]);
+        assert_eq!(labels("scene M { stage { monitor sc } sprite P { scripts: [\"a.rk\"] } }", "monitor sc"), vec!["score"]);
+        let block = "scene M { sprite P { scripts: [\"a.rk\"] monitor path { ";
+        assert_eq!(labels(block, "path { "), vec!["position", "size", "visible", "maximized"]);
+        assert_eq!(labels(&format!("{block}maximized: "), "maximized: "), vec!["true", "false"]);
+        assert_eq!(labels(&format!("{block}size: "), "size: "), vec!["(100, 200)"]);
+        // Property completion continues after the block closes, and offers `monitor` itself.
+        let after = labels(&format!("{block}}} "), "{ } ");
+        assert!(after.contains(&"costume".to_string()) && after.contains(&"monitor".to_string()), "{after:?}");
+
+        let text = "scene M { sprite P { scripts: [\"a.rk\"] monitor path { size: (10, 20) } } }";
+        assert!(scene_diagnostics(&uri, text).is_empty());
+        let diagnostics = scene_diagnostics(&uri, &text.replace("monitor path", "monitor nope"));
+        assert_eq!(diagnostics[0]["range"], json!({"start": {"line": 0, "character": 47}, "end": {"line": 0, "character": 51}}));
+
+        let at = |needle: &str| Position { line: 0, character: text.find(needle).unwrap() as u32 + 1 };
+        let definition = scene_definition(&uri, &document(text), at("path {"));
+        assert!(definition["uri"].as_str().unwrap().ends_with("/a.rk"), "{definition}");
+        assert_eq!(definition["range"]["start"], json!({"line": 2, "character": 11}));
+        let hover = |needle: &str| scene_hover(&uri, &document(text), at(needle))["contents"]["value"].as_str().unwrap().to_string();
+        assert!(hover("path {").contains("list `path`"));
+        assert!(hover("size:").contains("size: (width, height)"));
+        assert!(hover("monitor").contains("**monitor**"));
+
+        let symbols = scene_document_symbols(&document(text));
+        assert_eq!(symbols[0]["children"][0]["children"][0]["name"], "path");
+        let kinds = scene_semantic_tokens("scene M { stage { monitor score {} } }")
+            .chunks_exact(5)
+            .map(|token| TOKEN_TYPES[token[3] as usize])
+            .collect::<Vec<_>>();
+        assert_eq!(kinds, vec!["keyword", "namespace", "keyword", "keyword", "variable"]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn library_project(name: &str) -> PathBuf {
@@ -1019,5 +1115,85 @@ xs.push(1)", &HashMap::new());
         let own = "ns Text { fn mine() {} }\nText.";
         let own_items = completion_items(Some(&document(own)), &json!({"position": {"line": 1, "character": 5}}));
         assert!(!own_items.iter().any(|item| item["label"] == "codeAt"));
+    }
+
+    #[test]
+    fn sprite_declarations_are_completed_highlighted_and_shown_in_hover() {
+        let items = completion_items(Some(&document("spr")), &json!({"position": {"line": 0, "character": 3}}));
+        assert!(items.iter().any(|item| item["label"] == "sprite"));
+
+        let source = "sprite var hp: int = 1\nhp += 1\nvar sprite: int = 2\nsprite const xs: Array<int> = [1]";
+        assert!(source_diagnostics("file:///test.rk", source, &HashMap::new()).is_empty());
+        let keyword = semantic_type_at(source, 0, 7);
+        assert!(keyword.is_some() && semantic_type_at(source, 0, 0) == keyword);
+        // `sprite` used as a name is a variable.
+        assert_eq!(semantic_type_at(source, 2, 4), semantic_type_at(source, 0, 11));
+
+        let hover = |line, character| {
+            hover_result(&document(source), Position { line, character })["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(hover(1, 0).contains("sprite var hp: int") && hover(1, 0).contains("clone"), "{}", hover(1, 0));
+        assert!(hover(3, 13).contains("sprite const xs: Array<int>"), "{}", hover(3, 13));
+        assert!(!hover(2, 4).contains("sprite var"), "{}", hover(2, 4));
+
+        let diagnostics = source_diagnostics("file:///test.rk", "fn f() { sprite var x: int = 1 }", &HashMap::new());
+        assert!(diagnostics[0]["message"].as_str().unwrap().contains("module scope"));
+    }
+
+    #[test]
+    fn special_target_names_are_completed_and_shown_in_hover() {
+        let labels = |text: &str| {
+            completion_at(text, text.len())
+                .iter()
+                .map(|item| item["label"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels("Scratch.Motion.goTo(\""), ["_random_", "_mouse_"]);
+        assert_eq!(labels("Scratch.Motion.goTo(\"_r"), ["_random_"]);
+        assert_eq!(labels("Scratch.Motion.pointTowards(\""), ["_mouse_", "_random_"]);
+        assert_eq!(labels("if (Scratch.Sensing.touchingObject(\""), ["_mouse_", "_edge_"]);
+        assert_eq!(labels("Scratch.Sensing.distanceTo(\""), ["_mouse_"]);
+        assert_eq!(labels("Scratch.Control.createCloneOf(\""), ["_myself_"]);
+        // No completion in other strings.
+        assert!(labels("Scratch.Looks.say(\"").is_empty());
+        assert!(labels("Scratch.Motion.goTo(\"a\" + \"").is_empty());
+
+        // Aliases and direct imports resolve to the same block.
+        for (import, call) in [
+            ("use Scratch.Motion as motion", "motion.goTo(\""),
+            ("use Scratch.Motion.{goTo}", "goTo(\""),
+        ] {
+            let document = document(&format!("{import}\n{call}"));
+            let items = completion_items(
+                Some(&document),
+                &json!({"position": {"line": 1, "character": call.len()}}),
+            );
+            assert_eq!(items.len(), 2, "{import}: {items:?}");
+        }
+
+        // Inside a closed string the whole name is replaced, but not the closing quote.
+        let source = "Scratch.Motion.goTo(\"_mouse_\")";
+        let items = completion_at(source, 22);
+        assert_eq!(items[0]["textEdit"]["range"]["start"]["character"], 21);
+        assert_eq!(items[0]["textEdit"]["range"]["end"]["character"], 28);
+
+        // Typing the closing quote does not open a list.
+        let after_quote = completion_items(
+            Some(&document(source)),
+            &json!({"position": {"line": 0, "character": 29}, "context": {"triggerKind": 2, "triggerCharacter": "\""}}),
+        );
+        assert!(after_quote.is_empty(), "{after_quote:?}");
+
+        let hover = |character| {
+            hover_result(&document(source), Position { line: 0, character })["contents"]["value"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(hover(23).contains("mouse pointer"));
+        assert!(hover(16).contains("\"_random_\""));
     }
 }

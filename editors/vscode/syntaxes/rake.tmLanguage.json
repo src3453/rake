@@ -76,6 +76,7 @@
     },
     "keywords": {
       "patterns": [
+        {"name": "keyword.control.rake", "match": "\\bsprite(?=\\s+(?:var|const)\\b)"},
         {
           "name": "keyword.control.rake",
           "match": "\\b(var|const|class|enum|public|private|fn|warp|event|send|if|else|while|match|return|self)\\b"

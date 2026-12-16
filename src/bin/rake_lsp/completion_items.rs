@@ -184,3 +184,54 @@ fn scratch_namespace_completions(
     }
     items
 }
+
+/// Completions inside a string literal: the special names of a target argument, such
+/// as `_mouse_` in `Scratch.Motion.goTo("`. `None` when the cursor is not in a string.
+fn string_completion_items(document: &Document, position: Position) -> Option<Vec<Value>> {
+    let before = document.text_until(position);
+    let quote = before.rfind('"')?;
+    let typed = &before[quote + 1..];
+    if typed.contains('\n') {
+        return None;
+    }
+    // The text before an opening quote is complete; before a closing one it is not.
+    let tokens = source_tokens(&before[..quote]).ok()?;
+    let Some((name, argument)) = builtin_argument_at_end(&tokens) else {
+        return Some(Vec::new());
+    };
+    // Replace the rest of an already closed name, but nothing after an open quote.
+    let after = document
+        .text
+        .split('\n')
+        .nth(position.line as usize)
+        .and_then(|line| line.strip_prefix(before.rsplit('\n').next().unwrap_or("")))
+        .unwrap_or("");
+    let rest = after
+        .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .filter(|end| after[*end..].starts_with('"'))
+        .unwrap_or(0) as u32;
+    let start_character = position.character - typed.encode_utf16().count() as u32;
+    Some(
+        rake::special_target_descriptions(&name, argument)
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| target.name.starts_with(typed))
+            .map(|(index, target)| {
+                json!({
+                    "label": target.name,
+                    "kind": 21,
+                    "detail": target.description,
+                    "sortText": format!("0-{index}"),
+                    "filterText": target.name,
+                    "textEdit": {
+                        "range": {
+                            "start": {"line": position.line, "character": start_character},
+                            "end": {"line": position.line, "character": position.character + rest}
+                        },
+                        "newText": target.name
+                    }
+                })
+            })
+            .collect(),
+    )
+}

@@ -96,6 +96,25 @@ fn hover_result(document: &Document, position: Position) -> Value {
             && position.character >= token.start_character
             && position.character < token.start_character + token.length
     }) {
+        if token.kind == SourceTokenKind::String {
+            let target = builtin_argument_at_end(&tokens[..index]).and_then(|(name, argument)| {
+                rake::special_target_descriptions(&name, argument)
+                    .iter()
+                    .find(|target| target.name == token.text)
+            });
+            if let Some(target) = target {
+                return json!({
+                    "contents": {
+                        "kind": "markdown",
+                        "value": format!("`\"{}\"`: {}\n\nSpecial Scratch target name.", target.name, target.description)
+                    },
+                    "range": {
+                        "start": {"line": token.line, "character": token.start_character},
+                        "end": {"line": token.line, "character": token.start_character + token.length}
+                    }
+                });
+            }
+        }
         if let Some(name) = builtin_name_at(&tokens, index)
             .or_else(|| scratch_list_method_name_at(&tokens, index, &analyzed_occurrences))
         {
@@ -107,7 +126,17 @@ fn hover_result(document: &Document, position: Position) -> Value {
                 let extension_note = block.extension.map(|extension| {
                     format!("\n\nScratch extension `{extension}`; available in {}.", block.runtimes.join(" and "))
                 }).unwrap_or_default();
-                let detail = format!("```rake\n{signature}\n```\n\n{}{}", block.description, extension_note);
+                let special_targets = rake::special_target_descriptions(block.name, 0);
+                let target_note = if special_targets.is_empty() {
+                    String::new()
+                } else {
+                    let names = special_targets
+                        .iter()
+                        .map(|target| format!("\n- `\"{}\"`: {}", target.name, target.description))
+                        .collect::<String>();
+                    format!("\n\n`target` is a sprite name or a special name:\n{names}")
+                };
+                let detail = format!("```rake\n{signature}\n```\n\n{}{extension_note}{target_note}", block.description);
                 return json!({
                     "contents": {"kind": "markdown", "value": detail},
                     "range": {
@@ -304,7 +333,11 @@ fn hover_result(document: &Document, position: Position) -> Value {
             "Constant value.",
         )
     };
-    let detail = format!("```rake\n{signature}\n```\n\n{description}");
+    let detail = if occurrence.sprite {
+        format!("```rake\nsprite {signature}\n```\n\n{description} Belongs to this sprite only; each clone has its own copy.")
+    } else {
+        format!("```rake\n{signature}\n```\n\n{description}")
+    };
     json!({
         "contents": {
             "kind": "markdown",

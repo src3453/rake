@@ -53,8 +53,20 @@ fn path_to_uri(path: &Path) -> String {
 
 fn scene_diagnostics(uri: &str, text: &str) -> Vec<Value> {
     let path = uri_to_path(uri);
-    match parse_scene(text, path.as_deref()) {
-        Ok(_) => Vec::new(),
+    let result = parse_scene(text, path.as_deref()).and_then(|scene| {
+        // Whether a monitor names a variable or a list is known only after compiling the scripts.
+        let monitored = !scene.stage.monitors.is_empty() || scene.sprites.iter().any(|sprite| !sprite.monitors.is_empty());
+        match path.as_deref().filter(|_| monitored) {
+            Some(path) => match compile_scene_source(text, path, None) {
+                // Errors inside a script are reported in that script.
+                Err(error) if error.file == path => Err(error.message),
+                _ => Ok(()),
+            },
+            None => Ok(()),
+        }
+    });
+    match result {
+        Ok(()) => Vec::new(),
         Err(message) => {
             let mut diagnostic = diagnostic_for(text, &message);
             diagnostic["source"] = json!("rake-scene");
@@ -78,6 +90,9 @@ enum SceneContext {
     Scene,
     Stage,
     Sprite,
+    Monitor,
+    /// The name after `monitor`.
+    MonitorName,
     Value,
 }
 
@@ -88,8 +103,8 @@ fn scene_token_index_before(tokens: &[SourceToken], position: Position) -> usize
         .count()
 }
 
-fn scene_context(tokens: &[SourceToken], position: Position) -> (SceneContext, Option<String>) {
-    let before = &tokens[..scene_token_index_before(tokens, position)];
+/// The block that encloses the end of `before`.
+fn scene_block(before: &[SourceToken]) -> SceneContext {
     let mut stack: Vec<&str> = Vec::new();
     for (index, token) in before.iter().enumerate() {
         if token.kind != SourceTokenKind::Symbol {
@@ -97,13 +112,14 @@ fn scene_context(tokens: &[SourceToken], position: Position) -> (SceneContext, O
         }
         match token.text.as_str() {
             "{" => {
-                let owner = before[..index]
-                    .iter()
-                    .rev()
-                    .find(|candidate| matches!(candidate.text.as_str(), "scene" | "stage" | "sprite"))
-                    .map(|candidate| candidate.text.as_str())
-                    .unwrap_or("scene");
-                stack.push(owner);
+                // `scene Name {`, `sprite Name {`, `monitor name {`, or `stage {`.
+                let keyword = |back: usize, expected: &[&str]| {
+                    index
+                        .checked_sub(back)
+                        .map(|previous| before[previous].text.as_str())
+                        .filter(|text| expected.contains(text))
+                };
+                stack.push(keyword(2, &["scene", "sprite", "monitor"]).or_else(|| keyword(1, &["stage"])).unwrap_or("scene"));
             }
             "}" => {
                 stack.pop();
@@ -111,12 +127,37 @@ fn scene_context(tokens: &[SourceToken], position: Position) -> (SceneContext, O
             _ => {}
         }
     }
-    let block = match stack.last() {
-        None => return (SceneContext::TopLevel, None),
-        Some(&"scene") if stack.len() == 1 => return (SceneContext::Scene, None),
+    match stack.last() {
+        None => SceneContext::TopLevel,
+        Some(&"scene") if stack.len() == 1 => SceneContext::Scene,
         Some(&"stage") => SceneContext::Stage,
+        Some(&"monitor") => SceneContext::Monitor,
         _ => SceneContext::Sprite,
-    };
+    }
+}
+
+/// Whether the token at `index` is the name after the `monitor` keyword.
+fn is_monitor_name(tokens: &[SourceToken], index: usize) -> bool {
+    let text = |back: usize| index.checked_sub(back).map(|previous| tokens[previous].text.as_str());
+    tokens[index].kind == SourceTokenKind::Identifier
+        && text(1) == Some("monitor")
+        && !matches!(text(2), Some("scene" | "sprite" | "monitor"))
+}
+
+fn scene_context(tokens: &[SourceToken], position: Position) -> (SceneContext, Option<String>) {
+    let before = &tokens[..scene_token_index_before(tokens, position)];
+    let block = scene_block(before);
+    if matches!(block, SceneContext::TopLevel | SceneContext::Scene) {
+        return (block, None);
+    }
+    if matches!(block, SceneContext::Stage | SceneContext::Sprite) {
+        let last = before.len() - 1;
+        // A space after a complete name means the cursor is past it.
+        let touching = before[last].line == position.line && before[last].start_character + before[last].length >= position.character;
+        if (before[last].text == "monitor" && !touching) || (is_monitor_name(before, last) && touching) {
+            return (SceneContext::MonitorName, None);
+        }
+    }
     // After `name:` (and before the next property) the cursor is in a value.
     let mut depth = 0;
     for (index, token) in before.iter().enumerate().rev() {
@@ -150,6 +191,90 @@ fn is_scene_position_inside_list(before: &[SourceToken], colon: usize) -> bool {
         }
     }
     depth > 0
+}
+
+/// One `stage` or `sprite` block: its name, token range, and `scripts` paths.
+struct SceneTargetBlock {
+    stage: bool,
+    tokens: std::ops::Range<usize>,
+    scripts: Vec<String>,
+}
+
+/// The target blocks of a scene that may not parse yet.
+fn scene_target_blocks(tokens: &[SourceToken]) -> Vec<SceneTargetBlock> {
+    let text = |index: usize| tokens.get(index).map(|token| token.text.as_str());
+    let mut blocks: Vec<SceneTargetBlock> = Vec::new();
+    let mut depth = 0;
+    let mut index = 0;
+    while index < tokens.len() {
+        if tokens[index].kind == SourceTokenKind::Symbol {
+            match tokens[index].text.as_str() {
+                "{" => {
+                    depth += 1;
+                    let stage = index >= 1 && text(index - 1) == Some("stage");
+                    let sprite = index >= 2 && text(index - 2) == Some("sprite");
+                    if depth == 2 && (stage || sprite) {
+                        blocks.push(SceneTargetBlock { stage: !sprite, tokens: index..tokens.len(), scripts: Vec::new() });
+                    }
+                }
+                "}" => {
+                    if depth == 2 {
+                        if let Some(block) = blocks.last_mut() {
+                            block.tokens.end = index + 1;
+                        }
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        } else if depth == 2 && tokens[index].text == "scripts" && text(index + 1) == Some(":") {
+            let paths = tokens[index + 2..].iter().take_while(|token| token.text != "]").filter(|token| token.kind == SourceTokenKind::String);
+            if let Some(block) = blocks.last_mut() {
+                block.scripts = paths.map(|token| token.text.clone()).collect();
+            }
+        }
+        index += 1;
+    }
+    blocks
+}
+
+/// The variables and lists that a `monitor` at token `index` can name, each with the script that declares it.
+fn scene_monitor_targets(uri: &str, text: &str, index: usize) -> Vec<(SceneMonitorCandidate, PathBuf)> {
+    let Ok(tokens) = scene_source_tokens(text) else {
+        return Vec::new();
+    };
+    let Some(scene_path) = uri_to_path(uri) else {
+        return Vec::new();
+    };
+    let base = scene_path.parent().unwrap_or(Path::new(""));
+    let runtime = tokens
+        .windows(3)
+        .find(|window| window[0].text == "runtime" && window[1].text == ":")
+        .and_then(|window| Runtime::parse(&window[2].text))
+        .unwrap_or_default();
+    let blocks = scene_target_blocks(&tokens);
+    // The last block wins because an unclosed one extends to the end of the file.
+    let Some(owner) = blocks.iter().rposition(|block| block.tokens.contains(&index)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(SceneMonitorCandidate, PathBuf)> = Vec::new();
+    for (position, block) in blocks.iter().enumerate() {
+        if position != owner && !blocks[owner].stage {
+            continue;
+        }
+        for script in &block.scripts {
+            let path = base.join(script);
+            for candidate in scene_monitor_candidates(&path, runtime) {
+                // The Stage owns shared variables of every script; a sprite owns only its own.
+                let available = if blocks[owner].stage { !candidate.target_owned || position == owner } else { candidate.target_owned };
+                if available && !found.iter().any(|(other, _)| other.name == candidate.name) {
+                    found.push((candidate, path.clone()));
+                }
+            }
+        }
+    }
+    found.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
+    found
 }
 
 fn line_prefix(source: &str, position: Position) -> String {
@@ -220,8 +345,13 @@ fn scene_completion_items(uri: &str, document: Option<&Document>, params: &Value
         return Vec::new();
     };
     let prefix = line_prefix(&document.text, position);
+    let in_string = prefix.matches('"').count() % 2 == 1;
+    // A closing quote also triggers completion; nothing should pop up after it.
+    if !in_string && params["context"]["triggerCharacter"] == "\"" {
+        return Vec::new();
+    }
     // Inside an unterminated string: complete project file paths.
-    if prefix.matches('"').count() % 2 == 1 {
+    if in_string {
         let start = prefix.rfind('"').map(|index| prefix[..=index].encode_utf16().count() as u32).unwrap_or(position.character);
         let text_before_cursor = document.text_until(position);
         let property_prefix = text_before_cursor
@@ -270,7 +400,32 @@ fn scene_completion_items(uri: &str, document: Option<&Document>, params: &Value
 
     let tokens = scene_source_tokens(&document.text_until(position)).unwrap_or_default();
     let (context, property) = scene_context(&tokens, position);
+    let monitor_item = json!({
+        "label": "monitor",
+        "kind": 14,
+        "insertTextFormat": 2,
+        "insertText": "monitor ${1:name} {\n\tposition: (${2:5}, ${3:5})\n\tvisible: ${4|true,false|}\n}",
+        "detail": "The initial state of a variable or list monitor"
+    });
     match context {
+        SceneContext::MonitorName => scene_monitor_targets(uri, &document.text, scene_token_index_before(&tokens, position).saturating_sub(1))
+            .into_iter()
+            .map(|(candidate, path)| {
+                json!({
+                    "label": candidate.name,
+                    "kind": 6,
+                    "detail": format!(
+                        "{} in {}",
+                        if candidate.list { "list" } else { "variable" },
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                })
+            })
+            .collect(),
+        SceneContext::Monitor => scene_monitor_property_descriptions()
+            .iter()
+            .map(scene_property_item)
+            .collect(),
         SceneContext::TopLevel => vec![json!({
             "label": "scene",
             "kind": 14,
@@ -288,19 +443,12 @@ fn scene_completion_items(uri: &str, document: Option<&Document>, params: &Value
             scene_property_descriptions()
                 .iter()
                 .filter(|description| if stage { description.stage } else { description.sprite })
-                .map(|description| {
-                    json!({
-                        "label": description.name,
-                        "kind": 10,
-                        "detail": description.detail,
-                        "documentation": {"kind": "markdown", "value": description.documentation},
-                        "insertText": format!("{}: ", description.name)
-                    })
-                })
+                .map(scene_property_item)
+                .chain(std::iter::once(monitor_item))
                 .collect()
         }
         SceneContext::Value => match property.as_deref() {
-            Some("visible") | Some("draggable") => ["true", "false"]
+            Some("visible") | Some("draggable") | Some("maximized") => ["true", "false"]
                 .iter()
                 .map(|value| json!({"label": value, "kind": 14}))
                 .collect(),
@@ -313,37 +461,68 @@ fn scene_completion_items(uri: &str, document: Option<&Document>, params: &Value
                 .map(|style| json!({"label": format!("\"{style}\""), "kind": 12}))
                 .collect(),
             Some("position") => vec![json!({"label": "(0, 0)", "kind": 12, "insertTextFormat": 2, "insertText": "(${1:0}, ${2:0})"})],
+            Some("size") if scene_block(&tokens) == SceneContext::Monitor => {
+                vec![json!({"label": "(100, 200)", "kind": 12, "insertTextFormat": 2, "insertText": "(${1:100}, ${2:200})"})]
+            }
             _ => Vec::new(),
         },
     }
 }
 
-fn scene_token_at(text: &str, position: Position) -> Option<SourceToken> {
-    scene_source_tokens(text).ok()?.into_iter().find(|token| {
-        token.line == position.line
-            && token.start_character <= position.character
-            && position.character <= token.start_character + token.length
+fn scene_property_item(description: &rake::ScenePropertyDescription) -> Value {
+    json!({
+        "label": description.name,
+        "kind": 10,
+        "detail": description.detail,
+        "documentation": {"kind": "markdown", "value": description.documentation},
+        "insertText": format!("{}: ", description.name)
     })
 }
 
+/// The tokens of `text` and the index of the one under `position`.
+fn scene_token_at(text: &str, position: Position) -> Option<(Vec<SourceToken>, usize)> {
+    let tokens = scene_source_tokens(text).ok()?;
+    let index = tokens.iter().position(|token| {
+        token.line == position.line
+            && token.start_character <= position.character
+            && position.character <= token.start_character + token.length
+    })?;
+    Some((tokens, index))
+}
+
 fn scene_hover(uri: &str, document: &Document, position: Position) -> Value {
-    let Some(token) = scene_token_at(&document.text, position) else {
+    let Some((tokens, index)) = scene_token_at(&document.text, position) else {
         return Value::Null;
     };
+    let token = &tokens[index];
     let range = json!({
         "start": {"line": token.line, "character": token.start_character},
         "end": {"line": token.line, "character": token.start_character + token.length}
     });
     let markdown = match token.kind {
+        SourceTokenKind::Identifier if is_monitor_name(&tokens, index) => {
+            let targets = scene_monitor_targets(uri, &document.text, index);
+            let Some((candidate, path)) = targets.iter().find(|(candidate, _)| candidate.name == token.text) else {
+                return Value::Null;
+            };
+            let kind = if candidate.list { "list" } else { "variable" };
+            format!("**monitor** of the {kind} `{}`, declared in `{}`", candidate.name, path.display())
+        }
         SourceTokenKind::Identifier => {
-            if let Some(description) = scene_property_descriptions().iter().find(|description| description.name == token.text) {
+            let descriptions = if scene_block(&tokens[..index]) == SceneContext::Monitor {
+                scene_monitor_property_descriptions()
+            } else {
+                scene_property_descriptions()
+            };
+            if let Some(description) = descriptions.iter().find(|description| description.name == token.text) {
                 format!("```rks\n{}\n```\n\n{}", description.detail, description.documentation)
             } else {
                 match token.text.as_str() {
                     "scene" => "**scene** declares the one Scratch project described by this file.".to_string(),
                     "stage" => "**stage** configures the Scratch Stage: backdrops, sounds, and Stage scripts.".to_string(),
                     "sprite" => "**sprite** declares a Scratch Sprite with its costumes, initial state, and scripts.".to_string(),
-                    "runtime" => "**runtime** selects `scratch` or `turbowarp` for extension availability checks. The default is `scratch`; built-in Pen and Music blocks are available in both.".to_string(),
+                    "monitor" => "**monitor** sets the initial position, size, and visibility of the monitor for a variable or list. Shared variables belong in the `stage` block; `sprite var` and local variables belong in their sprite's block.".to_string(),
+                    "runtime" => "**runtime** selects `scratch` or `turbowarp` for extension availability checks. The default is `scratch`; the Scratch extensions (Pen, Music, Text2Speech, Translate, hardware extensions, ...) are available in both, and `Scratch.Extension.TurboWarp` blocks only in `turbowarp`.".to_string(),
                     _ => return Value::Null,
                 }
             }
@@ -362,9 +541,13 @@ fn scene_hover(uri: &str, document: &Document, position: Position) -> Value {
 }
 
 fn scene_definition(uri: &str, document: &Document, position: Position) -> Value {
-    let Some(token) = scene_token_at(&document.text, position) else {
+    let Some((tokens, index)) = scene_token_at(&document.text, position) else {
         return Value::Null;
     };
+    let token = &tokens[index];
+    if is_monitor_name(&tokens, index) {
+        return scene_monitor_definition(uri, &document.text, index, &token.text).unwrap_or(Value::Null);
+    }
     if token.kind != SourceTokenKind::String {
         return Value::Null;
     }
@@ -381,6 +564,38 @@ fn scene_definition(uri: &str, document: &Document, position: Position) -> Value
         "uri": path_to_uri(&resolved),
         "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}
     })
+}
+
+/// The declaration of the variable or list that the `monitor` at token `index` names.
+fn scene_monitor_definition(uri: &str, text: &str, index: usize, name: &str) -> Option<Value> {
+    let targets = scene_monitor_targets(uri, text, index);
+    let (_, path) = targets.iter().find(|(candidate, _)| candidate.name == name)?;
+    let path = path.canonicalize().ok()?;
+    let path = PathBuf::from(path.to_string_lossy().trim_start_matches(r"\\?\"));
+    let script = Document { text: std::fs::read_to_string(&path).ok()?, version: None, path: Some(path.clone()) };
+    let tokens = source_tokens(&script.text).ok()?;
+    let depth = |line: u32, character: u32| {
+        tokens
+            .iter()
+            .take_while(|token| (token.line, token.start_character) < (line, character))
+            .fold(0, |depth, token| match (token.kind, token.text.as_str()) {
+                (SourceTokenKind::Symbol, "{") => depth + 1,
+                (SourceTokenKind::Symbol, "}") => depth - 1,
+                _ => depth,
+            })
+    };
+    // A local can reuse a module variable's name; the module variable keeps the plain Scratch name.
+    let declaration = analyze_document(&script)
+        .into_iter()
+        .filter(|symbol| symbol.declaration && symbol.name == name && !symbol.function && !symbol.parameter)
+        .min_by_key(|symbol| depth(symbol.line, symbol.character))?;
+    Some(json!({
+        "uri": path_to_uri(&path),
+        "range": {
+            "start": {"line": declaration.line, "character": declaration.character},
+            "end": {"line": declaration.line, "character": declaration.character + declaration.length}
+        }
+    }))
 }
 
 fn scene_semantic_tokens(text: &str) -> Vec<u32> {
@@ -400,6 +615,7 @@ fn scene_semantic_tokens(text: &str) -> Vec<u32> {
         let (token_type, modifiers) = match token.kind {
             SourceTokenKind::Identifier if previous == Some("scene") => (types["namespace"], 0b11),
             SourceTokenKind::Identifier if previous == Some("sprite") => (types["type"], 0b11),
+            SourceTokenKind::Identifier if is_monitor_name(&tokens, index) => (types["variable"], 0),
             SourceTokenKind::Identifier if SCENE_KEYWORDS.contains(&token.text.as_str()) => (types["keyword"], 0),
             SourceTokenKind::Identifier if next == Some(":") => (types["variable"], 0),
             SourceTokenKind::Number => (types["number"], 0),
@@ -426,10 +642,19 @@ fn scene_document_symbols(document: &Document) -> Value {
         let start: u32 = line_text.chars().take(span.column.saturating_sub(1)).map(|character| character.len_utf16() as u32).sum();
         json!({"start": {"line": line, "character": start}, "end": {"line": line, "character": start + span.length as u32}})
     };
+    let monitors = |monitors: &[rake::SceneMonitor]| {
+        monitors
+            .iter()
+            .map(|monitor| {
+                let range = range_of(&monitor.span);
+                json!({"name": monitor.name, "detail": "monitor", "kind": 13, "range": range, "selectionRange": range})
+            })
+            .collect::<Vec<_>>()
+    };
     let mut children = Vec::new();
     if scene.has_stage {
         let range = range_of(&scene.stage.span);
-        children.push(json!({"name": "stage", "detail": format!("{} backdrop(s)", scene.stage.backdrops.len()), "kind": 19, "range": range, "selectionRange": range}));
+        children.push(json!({"name": "stage", "detail": format!("{} backdrop(s)", scene.stage.backdrops.len()), "kind": 19, "range": range, "selectionRange": range, "children": monitors(&scene.stage.monitors)}));
     }
     for sprite in &scene.sprites {
         let range = range_of(&sprite.span);
@@ -438,7 +663,8 @@ fn scene_document_symbols(document: &Document) -> Value {
             "detail": format!("sprite at ({}, {})", sprite.x, sprite.y),
             "kind": 5,
             "range": range,
-            "selectionRange": range
+            "selectionRange": range,
+            "children": monitors(&sprite.monitors)
         }));
     }
     let range = range_of(&scene.span);

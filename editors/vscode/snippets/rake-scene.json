@@ -40,5 +40,15 @@
       "}"
     ],
     "description": "Declare a Sprite"
+  },
+  "Monitor": {
+    "prefix": "monitor",
+    "body": [
+      "monitor ${1:name} {",
+      "\tposition: (${2:5}, ${3:5})",
+      "\tvisible: ${4|true,false|}",
+      "}"
+    ],
+    "description": "Set the initial state of a variable or list monitor"
   }
 }

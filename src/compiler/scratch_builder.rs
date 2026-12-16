@@ -92,12 +92,30 @@ impl ScratchBuilder {
             }
             EventKind::SpriteClicked => "event_whenthisspriteclicked",
             EventKind::CloneStart => "control_start_as_clone",
+            EventKind::Extension { name, .. } => extension_event_block(name)
+                .ok_or_else(|| format!("internal error: unknown extension event {name}"))?
+                .opcode,
             EventKind::BackdropSwitchedTo(backdrop) => {
                 fields.insert("BACKDROP".to_string(), json!([backdrop, null]));
                 "event_whenbackdropswitchesto"
             }
         };
         let hat = self.block(opcode, None, true, Value::Object(fields));
+        if let EventKind::Extension { name, values } = kind {
+            let block = extension_event_block(name).expect("checked above");
+            for (value, argument) in values.iter().zip(block.arguments) {
+                let input = match argument.menu {
+                    Some((menu_opcode, field)) => {
+                        let menu_id = self.block(menu_opcode, Some(&hat), false, json!({ field: [value, null] }));
+                        self.blocks.get_mut(&menu_id).unwrap()["shadow"] = json!(true);
+                        json!([1, menu_id])
+                    }
+                    None if argument.number => json!([1, [4, value]]),
+                    None => json!([1, [10, value]]),
+                };
+                self.input(&hat, argument.input, input);
+            }
+        }
         let mut script_body = leading.to_vec();
         script_body.extend(body.iter().cloned());
         let first = self.sequence(&script_body, &hat, None)?;
@@ -1184,6 +1202,8 @@ pub struct SymbolOccurrence {
     pub namespace_symbol: bool,
     pub scratch_list: bool,
     pub private_member: bool,
+    /// Declared with the `sprite` prefix.
+    pub sprite: bool,
     pub line: u32,
     pub character: u32,
     pub length: u32,

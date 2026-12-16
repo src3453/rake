@@ -43,9 +43,10 @@ Rakeで表せないものは近い形に変換し、警告を表示します。
 
 - Rakeで表せないブロックは `// [decompile]` コメントに置き換え、未対応のハットを持つスクリプトはコメントアウトして残します。
 - Rakeの識別子はASCIIのみなので、変数名・Sprite名・メッセージ名は変換し、元の名前をコメントに残します。Sprite名の変更はメニューの参照にも反映します。コスチューム名と音の名前はファイル名になるため、ファイル名に使えない文字は置き換えます。
-- 「このスプライトのみ」の変数とリストはStage変数（共有）に昇格します。クローンごとに値を持つ動作は失われます。
+- 「このスプライトのみ」の変数とリストは `sprite var` として出力します。Stageの変数と名前が重なる場合は、Sprite名を前に付けます。
 - モジュール変数の宣言は緑の旗で初期値を代入するため、保存されていた値で毎回初期化されます。Rakeでは変数宣言と複数の `greenFlag` ハンドラーを同じファイルに置けないので、2つ目以降の緑の旗スクリプトは最初のハンドラーから `send rake_green_flag_N` で起動します。
-- リストの初期項目、クラウド変数、モニター、拡張機能のブロックは復元しません。
+- 変数とリストのモニターは `monitor` ブロックとして出力します。スライダーは通常の表示になり、タイマーなど変数・リスト以外のモニターは復元しません。
+- リストの初期項目、クラウド変数、拡張機能のブロックは復元しません。
 
 ## シーン（.rks）
 
@@ -73,6 +74,30 @@ scene Game {
 ```
 
 Stageのプロパティは `backdrop` / `backdrops`、`current_backdrop`、`sounds`、`scripts`、`volume`、`tempo` です。Spriteのプロパティは `costume` / `costumes`、`current_costume`、`sounds`、`scripts`、`position`、`size`、`direction`、`visible`、`layer`、`draggable`、`rotation_style`（`"all around"` / `"left-right"` / `"don't rotate"`）、`volume` です。コスチュームは `"path"` か `(path, 中心X, 中心Y[, bitmapResolution])` で書き、中心を省略すると画像の中央になります。コスチュームと音の名前はファイル名（拡張子なし）で、`current_costume` には0始まりの番号か名前を指定します。対応形式は画像がSVG/PNG/JPEG/GIF/BMP、音がWAV/MP3です。コスチュームを省略したSpriteには既定の円、背景を省略したStageには白い背景を使います。`layer` が大きいほど手前に描画し、省略時は宣言順です。
+
+### 変数・リストのモニター
+
+`stage` と `sprite` の中に `monitor <変数名> { ... }` を書くと、ステージに表示する変数・リスト（`Array` と `Scratch.Generics.List`）のモニターの初期状態を指定できます。
+
+```rust
+stage {
+    scripts: ["../src/stage.rk"]
+    monitor score { position: (5, 5), maximized: true }
+    monitor ranking { position: (350, 5), size: (120, 200) }
+}
+
+sprite Player {
+    scripts: ["../src/player.rk"]
+    monitor hp { position: (5, 60), visible: false }
+}
+```
+
+- `position: (x, y)`: モニターの左上の位置です。ステージの左上を (0, 0) とするピクセル単位で、xは0〜480、yは0〜360（下向き）です。中央が原点のSpriteの `position` とは異なります。省略すると、左上から順に空いている場所へ並べます。
+- `size: (幅, 高さ)`: リストのモニターの大きさです（最大 480×360、省略時は 100×200）。変数のモニターの大きさはScratchが自動で決めるため、指定するとエラーになります。
+- `visible`: 最初に表示するかどうかです（省略時は `true`）。`false` でも位置や大きさは保存され、スクリプトから表示したときに使われます。
+- `maximized`: 変数では値だけを大きく表示するScratchの「大きな表示」、リストではステージ全体を覆う表示になります（省略時は `false`）。最大化したリストに `position` と `size` は指定できません。
+
+共有変数（通常の `var`）のモニターは、宣言がSpriteのスクリプトにあっても `stage` に書きます。`sprite var` とローカル変数のモニターは、そのSpriteに書きます。オブジェクトのフィールドは `player_position_x` のようにScratch上の変数名で指定します。宣言のない名前や、書く場所の誤りはエラーです。`monitor` を書かない変数とリストは表示しません。
 
 コンパイラーは、シーン宣言が1つだけであること、Sprite名の重複、未知のプロパティ、値の型と範囲、参照ファイルの存在を検査します。各 `.rk` は独立にコンパイルしてから割り当て先ターゲットへ結合します。複数ソースで同名のモジュール直下変数は1つのStage変数として共有し、同名のメッセージは同じbroadcastになります。同じターゲットで同名の関数（カスタムブロック）を定義すること、Spriteのローカル変数とStage変数の名前の衝突、Stageスクリプトでの動き・見た目などSprite専用ブロックの使用はエラーです。`main.rks` によるシーン遷移、Prefab、Clone定義はまだ未対応です。
 
@@ -144,7 +169,7 @@ Scratch.Looks.say("count = " + text(count))
 
 ## 配列
 
-`Array<T>` は要素型 `T`（`int`、`float`、`bool`、`text`、enum、`Scratch.Generics.Value`）の配列です。配列変数1つにつきScratchリストを1つ作り、モジュール直下の配列はStageのリスト、関数やイベント内の配列は実行先Spriteのリストになります。添字は `text[i]` と同じく0始まりで、Scratchの1始まりの添字へ変換します。
+`Array<T>` は要素型 `T`（`int`、`float`、`bool`、`text`、enum、`Scratch.Generics.Value`）の配列です。配列変数1つにつきScratchリストを1つ作り、モジュール直下の配列はStageのリスト（`sprite var` なら実行先Spriteのリスト）、関数やイベント内の配列は実行先Spriteのリストになります。添字は `text[i]` と同じく0始まりで、Scratchの1始まりの添字へ変換します。
 
 ```rake
 var scores: Array<int> = [30, 10, 20]
@@ -245,7 +270,27 @@ event reset {
 
 動作例は [examples/events.rk](examples/events.rk) を参照してください。
 
-変数の格納先は宣言位置で分けます。モジュール直下の変数はScratchのStage共有変数へ、関数内や制御ブロック内の変数は実行先Spriteの変数へ割り当てます。関数引数はScratchカスタムブロック引数です。Sprite変数は呼び出しごとのフレームではないため、同じSprite上で複数のスクリプトが並行して同じ関数を使う場合のローカル状態分離は今後の対応項目です。
+変数の格納先は宣言位置と `sprite` 接頭辞で分けます。モジュール直下の変数はScratchのStage共有変数へ、関数内や制御ブロック内の変数は実行先Spriteの変数へ割り当てます。関数引数はScratchカスタムブロック引数です。Sprite変数は呼び出しごとのフレームではないため、同じSprite上で複数のスクリプトが並行して同じ関数を使う場合のローカル状態分離は今後の対応項目です。
+
+### スプライト専用の変数
+
+モジュール直下の宣言に `sprite` を付けると、Stage共有ではなく、そのスクリプトを実行するSpriteの変数（Scratchの「このスプライトのみ」）になります。
+
+```rake
+var score: int = 0                    // すべてのスプライトで共有
+sprite var hp: int = 100              // このスプライトだけの変数
+sprite const speed: float = 2.5
+sprite var trail: Array<float> = []   // このスプライトだけのリスト
+```
+
+- 同じファイルのどの関数・イベントからも、通常の変数と同じように読み書きできます。
+- クローンは、作られた時点の値をコピーした自分専用の変数を持ちます。
+- 別のSpriteなら同じ名前を使えます。同じSpriteの複数のスクリプトが同じ名前で `sprite var` を宣言すると、1つの変数を共有します。
+- `Array<T>`、`SList.new()` のリスト、クラスのインスタンス（全フィールド）にも使えます。
+- 関数・イベント・ブロックの中では使えません（中の変数はもともと実行先Spriteに置かれます）。Stageスクリプトとライブラリでも使えません。
+- Stageの変数や、同じSpriteの別のスクリプトにあるローカル変数と名前が重なると、シーンのコンパイルエラーになります。
+
+`sprite` は `var` / `const` の直前でだけキーワードになるため、`sprite` という名前の変数も使えます。例は [examples/sprite_variables.rk](examples/sprite_variables.rk) を参照してください。
 
 `fn` の関数宣言と呼び出し（`int` / `float` / `bool` / `text` / enum / `Scratch.Generics.Value` の引数と戻り値）はScratchカスタムブロックへ変換します。戻り値は `fn add(a: int, b: int) -> int` のように型を宣言し、関数本体で `return a + b` と書きます。戻り値はコンパイル時に自動生成されるScratch変数へ保存され、式の中でも呼び出せます。戻り値あり関数はすべての経路で `return` が必要です。戻り値あり関数の再帰呼び出しは未対応です。配列（`Array<T>`）は関数の引数・戻り値にまだ使えません。`for` は未対応です。コンパイラは独自VMを出力せず、Scratch標準ブロックへ直接変換します。
 
@@ -279,6 +324,34 @@ var x: float = Scratch.Motion.xPosition()
 
 `use Scratch.Motion` は `Motion` という名前で名前空間を取り込みます。`use Scratch.Motion as motion` で別名を指定できます。`use Scratch.Motion.{move, rotate}` は選んだブロックを直接呼び出せるようにし、`use Scratch.Motion as motion.{move, rotate}` は選んだブロックを `motion.move()` / `motion.rotate()` として使えるようにします。`use Scratch.Motion.move as move` のように単一の関数やクラスに別名を付けることもできます。`use Scratch.Motion.*` は名前空間の直下にある宣言をすべて、末尾の名前で取り込みます。
 
+### ターゲットの指定と特殊名
+
+「〜へ行く」のようにリストから対象を選ぶブロックには、対象を文字列で渡します。スプライトは名前をそのまま書き、マウスのポインターなどの項目はScratchの内部名（特殊名）で書きます。
+
+```rake
+event Scratch.Events.greenFlag {
+    Scratch.Motion.goTo("Apple")            // スプライト Apple へ行く
+    Scratch.Motion.goTo("_random_")         // どこかの場所へ行く
+    Scratch.Motion.pointTowards("_mouse_")  // マウスのポインターへ向ける
+
+    var target: text = "Apple"
+    Scratch.Motion.goTo(target)             // 変数でも指定できる
+}
+```
+
+| 関数 | 特殊名 | Scratchでの表示 |
+|---|---|---|
+| `Scratch.Motion.goTo` | `"_random_"` | どこかの場所 |
+| | `"_mouse_"` | マウスのポインター |
+| `Scratch.Motion.pointTowards` | `"_mouse_"` | マウスのポインター |
+| | `"_random_"` | どれかの向き |
+| `Scratch.Sensing.touchingObject` | `"_mouse_"` | マウスのポインター |
+| | `"_edge_"` | 端 |
+| `Scratch.Sensing.distanceTo` | `"_mouse_"` | マウスのポインター |
+| `Scratch.Control.createCloneOf` | `"_myself_"` | 自分自身 |
+
+`"マウスのポインター"` のような表示名は使えません。コンパイラは名前を検査しないため、表示名や存在しないスプライト名を書いてもコンパイルエラーにならず、実行時に対象が見つかりません（`goTo` や `pointTowards` では何も起きません）。エディターでは引用符の中で特殊名が補完され、関数や特殊名にカーソルを合わせると説明が表示されます。
+
 ### ライブラリ
 
 別ファイルの宣言は `from "<パス>" use ...` で読み込みます。パスはプロジェクトルート（`rake-ide.json` があるディレクトリ。なければコンパイルするファイルのディレクトリ）からの相対パスで、`.rk` は省略できます。
@@ -308,7 +381,7 @@ event greenFlag {
 
 組み込みブロックは `Scratch.Motion`、`Scratch.Looks`、`Scratch.Sound`、`Scratch.Events`、`Scratch.Control`、`Scratch.Sensing`、`Scratch.Operators` にあります。呼び出しは対応する標準 opcode のScratchブロックとして出力し、引数の個数と真偽値入力を型検査します。メニュー入力を取る主要なターゲット選択ブロックとbroadcastも利用できます。回転APIは `rotate()` / `rotateCW()` が時計回り、`rotateCCW()` が反時計回りです。Pen と Music の拡張ブロックは `Scratch.Extension.Pen` と `Scratch.Extension.Music` にあります。拡張ブロックを使うと、コンパイラは `.sb3` の `extensions` に必要な拡張IDだけを記録します。
 
-Scratch と TurboWarp は読み込み可能な拡張機能の範囲が異なるため、ビルド対象ランタイムを指定できます。`.rks` ではシーン直下の `runtime: "scratch"` または `runtime: "turbowarp"` で選び、省略時はScratchです。単体 `.rk` は `--runtime scratch|turbowarp` を指定でき、既定値はScratchです。現状のPen/Musicブロックは両方のランタイムで使える共通ブロックです。TurboWarpのURL指定カスタム拡張は、拡張URLをプロジェクトに渡す仕組みが未実装のため対象外です。
+Scratch と TurboWarp は読み込み可能な拡張機能の範囲が異なるため、ビルド対象ランタイムを指定できます。`.rks` ではシーン直下の `runtime: "scratch"` または `runtime: "turbowarp"` で選び、省略時はScratchです。単体 `.rk` は `--runtime scratch|turbowarp` を指定でき、既定値はScratchです。Scratchに同梱される拡張機能は両方のランタイムで使えます。TurboWarp専用の `Scratch.Extension.TurboWarp` はTurboWarpだけで使えます。TurboWarpのURL指定カスタム拡張は、拡張URLをプロジェクトに渡す仕組みが未実装のため対象外です。
 
 ```rake
 use Scratch.Extension.Pen as Pen
@@ -327,6 +400,30 @@ event Scratch.Events.greenFlag {
     Music.playNoteForBeats(60, 1)
 }
 ```
+
+Pen と Music 以外の拡張機能（Text2Speech、Translate、VideoSensing、Microbit、Wedo2、Ev3、Boost、GdxFor、MakeyMakey、TurboWarp）は、scratch-vm の拡張定義から `tools/extract_extensions.mjs` で自動生成しています（`src/compiler/builtins/generated_extension_blocks.rs`）。名前は Pen/Music と同じ規則で、名前空間が `Scratch.Extension.<拡張名>`、関数名がブロックのopcode、引数名がScratchの引数名のlowerCamelCaseです。メニュー入力は文字列で渡し、選べる値は補完とホバーの説明に出ます。レポーターの戻り値は数値なら `float`、文字なら `text`、真偽値なら `bool`、そのほかは `Scratch.Generics.Value` です。ハットブロックは `event` として書きます。選択値はリテラルで、メニューは文字列（または数値）、数値入力は数値で渡します（例: `event Microbit.whenButtonPressed("A") { ... }`、`event Ev3.whenDistanceLessThan(10) { ... }`）。非表示ブロックと、micro:bitの `displaySymbol`（マトリクス入力）はまだ対象外です。scratch-vm を更新したら次のコマンドで再生成します。
+
+```powershell
+node tools/extract_extensions.mjs
+```
+
+```rake
+use Scratch.Extension.Text2Speech as Speech
+use Scratch.Extension.Translate as Translate
+
+Speech.setVoice("TENOR")
+Speech.speakAndWait(Translate.getTranslate("hello", "ja"))
+```
+
+```rake
+use Scratch.Extension.Microbit as Microbit
+
+event Microbit.whenGesture("shaken") {
+    Scratch.Looks.say("shaken!")
+}
+```
+
+例は [examples/extensions_speech.rk](examples/extensions_speech.rk) を参照してください。
 
 色パラメーターは `Pen.changeColorParamBy("color", 10)`、`Pen.setColorParamTo("brightness", 80)` のように指定します。Musicのドラムと楽器はブロックのメニュー引数として数値または式を渡します。
 完全な例は [examples/extensions.rk](examples/extensions.rk) を参照してください。

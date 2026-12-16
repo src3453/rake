@@ -22,6 +22,46 @@ impl TypeChecker {
         }
     }
 
+    /// An extension hat block such as `Scratch.Extension.Microbit.whenButtonPressed("A")`.
+    fn extension_event_kind(
+        type_token: &Token,
+        description: &BuiltinEventDescription,
+        block: &ExtensionEventBlock,
+        values: &[Expr],
+        has_parentheses: bool,
+    ) -> Result<EventKind, String> {
+        let name = description.name;
+        if block.arguments.is_empty() {
+            if !values.is_empty() || has_parentheses {
+                return Err(diagnostic(type_token, format!("event {name} takes no arguments or parentheses")));
+            }
+            return Ok(EventKind::Extension { name: name.to_string(), values: Vec::new() });
+        }
+        if !has_parentheses || values.len() != block.arguments.len() {
+            return Err(diagnostic(
+                type_token,
+                format!("event {name} expects {} selector value(s): {}", block.arguments.len(), description.signature),
+            ));
+        }
+        let mut selected = Vec::new();
+        for (value, argument) in values.iter().zip(block.arguments) {
+            match (&value.kind, argument.number) {
+                (ExprKind::Number(number), _) => selected.push(number.clone()),
+                (ExprKind::Text(text), false) => selected.push(text.clone()),
+                _ => {
+                    return Err(diagnostic(
+                        &value.token,
+                        format!(
+                            "event {name} value must be {} literal",
+                            if argument.number { "a number" } else { "a string or number" }
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(EventKind::Extension { name: name.to_string(), values: selected })
+    }
+
     fn event_kind(
         type_token: &Token,
         event_type: &str,
@@ -29,6 +69,12 @@ impl TypeChecker {
         values: &[Expr],
         has_parentheses: bool,
     ) -> Result<EventKind, String> {
+        if let (Some(description), Some(block)) = (
+            builtin_event(resolved_event_type).filter(|event| event.extension.is_some()),
+            extension_event_block(resolved_event_type),
+        ) {
+            return Self::extension_event_kind(type_token, description, block, values, has_parentheses);
+        }
         match resolved_event_type {
             "Scratch.Events.greenFlag" if values.is_empty() && !has_parentheses => {
                 Ok(EventKind::GreenFlag)
@@ -139,6 +185,7 @@ impl TypeChecker {
                 id: argument.id.clone(),
                 argument_id: Some(argument.id.clone()),
                 storage: StorageClass::ProcedureArgument,
+                sprite: false,
                 initial_value: Value::Null,
                 semantic_id: if info.owner_class.is_some() {
                     format!("{}:param:{}", info.symbol_id, argument.name)
@@ -189,6 +236,7 @@ impl TypeChecker {
             semantic_id: id,
             argument_id: None,
             storage: StorageClass::Target,
+            sprite: false,
             initial_value: json!(0),
         }
     }
@@ -296,6 +344,17 @@ impl TypeChecker {
                 let resolved_event_type = self
                     .import_for(event_type, "")
                     .unwrap_or_else(|| event_type.clone());
+                if let Some(extension) = builtin_event(&resolved_event_type).and_then(|event| event.extension) {
+                    if !self.runtime.supports_extension(extension) {
+                        return Err(diagnostic(
+                            type_token,
+                            format!(
+                                "Scratch extension {extension:?} used by {resolved_event_type:?} is not available in the {} runtime",
+                                self.runtime.as_str()
+                            ),
+                        ));
+                    }
+                }
                 *kind = Some(Self::event_kind(
                     type_token,
                     event_type,
@@ -408,6 +467,7 @@ impl TypeChecker {
             }
             Stmt::VarDecl {
                 token,
+                sprite,
                 name_token,
                 name,
                 mutable,
@@ -423,6 +483,12 @@ impl TypeChecker {
                     return Err(diagnostic(
                         token,
                         format!("{name:?} is already declared in this scope"),
+                    ));
+                }
+                if *sprite && (self.current_function.is_some() || self.scopes.len() != 1) {
+                    return Err(diagnostic(
+                        token,
+                        "`sprite` variables must be declared at module scope; variables inside functions, events, and blocks already belong to the sprite",
                     ));
                 }
                 let initializer_type = self.check_expr_expecting(initializer, *annotation)?;
@@ -464,6 +530,7 @@ impl TypeChecker {
                         semantic_id: id,
                         argument_id: None,
                         storage: StorageClass::ProjectList,
+                        sprite: *sprite,
                         initial_value: json!([]),
                     };
                     self.scopes
@@ -543,6 +610,7 @@ impl TypeChecker {
                         semantic_id: format!("o:{:08x}", self.next_object_ordinal),
                         argument_id: None,
                         storage: StorageClass::ObjectBinding,
+                        sprite: *sprite,
                         initial_value: Value::Null,
                     };
                     let ordinal = self.next_object_ordinal;
@@ -576,7 +644,8 @@ impl TypeChecker {
                             id: field_id,
                             semantic_id: format!("class:{}:field:{}", class.name, field.name),
                             argument_id: None,
-                            storage: StorageClass::Project,
+                            storage: if *sprite { StorageClass::Target } else { StorageClass::Project },
+                            sprite: *sprite,
                             initial_value,
                         };
                         self.symbols.push(field_symbol.clone());
@@ -664,11 +733,12 @@ impl TypeChecker {
                     id: symbol_id.clone(),
                     semantic_id,
                     argument_id: None,
-                    storage: if self.current_function.is_none() && self.scopes.len() == 1 {
+                    storage: if !*sprite && self.current_function.is_none() && self.scopes.len() == 1 {
                         StorageClass::Project
                     } else {
                         StorageClass::Target
                     },
+                    sprite: *sprite,
                     initial_value: if declared_type.is_array() { json!([]) } else { json!(0) },
                 };
                 let mut value = value;

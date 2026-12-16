@@ -1,0 +1,18 @@
+// Extension blocks are generated from scratch-vm's extension definitions (tools/extract_extensions.mjs).
+// Namespace: Scratch.Extension.<Name>; function: the block's opcode; menu choices are passed as text.
+use Scratch.Events as Events
+use Scratch.Extension.Text2Speech as Speech
+use Scratch.Extension.Translate as Translate
+
+event Events.greenFlag {
+    Speech.setVoice("TENOR")
+    Speech.setLanguage("ja")
+    Speech.speakAndWait(Translate.getTranslate("hello", "ja"))
+}
+
+// Hat blocks of extensions are events; the selector values are literals.
+use Scratch.Extension.Microbit as Microbit
+
+event Microbit.whenGesture("shaken") {
+    Speech.speakAndWait("shaken")
+}

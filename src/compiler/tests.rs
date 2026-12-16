@@ -97,6 +97,113 @@ var tempo: float = Music.tempo()
     }
 
     #[test]
+    fn compiles_generated_scratch_extension_blocks() {
+        let source = r##"
+use Scratch.Extension.Text2Speech as TTS
+use Scratch.Extension.Translate as Translate
+use Scratch.Extension.Ev3 as Ev3
+use Scratch.Extension.Boost as Boost
+use Scratch.Extension.Microbit as Microbit
+TTS.setVoice("TENOR")
+TTS.speakAndWait(Translate.getTranslate("hello", "ja"))
+var distance: float = Ev3.getDistance()
+var seen: bool = Boost.seeingColor("red")
+Boost.motorOnFor("A", 1.5)
+Microbit.displayText("Hi")
+"##;
+        for runtime in [Runtime::Scratch, Runtime::TurboWarp] {
+            let (project, _, _) = compile_source_for_runtime(source, runtime)
+                .unwrap_or_else(|error| panic!("{} profile should compile: {error}", runtime.as_str()));
+            assert_eq!(project["extensions"], json!(["boost", "ev3", "microbit", "text2speech", "translate"]));
+            let blocks = project["targets"][1]["blocks"].as_object().unwrap();
+            let find = |opcode: &str| blocks.values().find(|block| block["opcode"] == opcode).unwrap_or_else(|| panic!("missing {opcode}"));
+            for opcode in [
+                "text2speech_setVoice", "text2speech_speakAndWait", "translate_getTranslate", "ev3_getDistance",
+                "boost_seeingColor", "boost_motorOnFor", "microbit_displayText",
+            ] {
+                find(opcode);
+            }
+            // Menu arguments are shadow blocks named after the menu, as scratch-vm builds them.
+            let voice = find("text2speech_menu_voices");
+            assert_eq!(voice["shadow"], json!(true));
+            assert_eq!(voice["fields"]["voices"], json!(["TENOR", null]));
+            assert_eq!(find("translate_menu_languages")["fields"]["languages"], json!(["ja", null]));
+            assert_eq!(find("boost_menu_MOTOR_ID")["fields"]["MOTOR_ID"], json!(["A", null]));
+        }
+        // Reporter result types: Ev3.getDistance is a number, seeingColor a boolean.
+        assert!(compile_source("use Scratch.Extension.Ev3 as Ev3\nvar distance: text = Ev3.getDistance()").is_err());
+        assert!(compile_source("use Scratch.Extension.Boost as Boost\nvar seen: int = Boost.seeingColor(\"red\")").is_err());
+        // Hat blocks are not callable.
+        assert!(compile_source("use Scratch.Extension.Microbit as Microbit\nMicrobit.whenButtonPressed(\"A\")").is_err());
+        // Argument counts are checked like every built-in block.
+        assert!(compile_source("use Scratch.Extension.Text2Speech as TTS\nTTS.speakAndWait()")
+            .unwrap_err()
+            .contains("speakAndWait"));
+    }
+
+    #[test]
+    fn extension_hat_blocks_compile_as_events() {
+        let source = r##"
+use Scratch.Extension.Microbit as Microbit
+use Scratch.Extension.Ev3 as Ev3
+use Scratch.Extension.Text2Speech as Speech
+event Microbit.whenButtonPressed("A") {
+    Speech.speakAndWait("hi")
+}
+event Ev3.whenDistanceLessThan(10) {
+    Speech.speakAndWait("close")
+}
+event Scratch.Extension.Microbit.whenGesture("shaken") {
+    Speech.speakAndWait("shaken")
+}
+"##;
+        let (project, _, _) = compile_source(source).unwrap();
+        assert_eq!(project["extensions"], json!(["ev3", "microbit", "text2speech"]));
+        let blocks = project["targets"][1]["blocks"].as_object().unwrap();
+        let hat = |opcode: &str| blocks.values().find(|block| block["opcode"] == opcode).unwrap_or_else(|| panic!("missing {opcode}"));
+        let button = hat("microbit_whenButtonPressed");
+        assert_eq!(button["topLevel"], json!(true));
+        let menu = button["inputs"]["BTN"][1].as_str().unwrap();
+        assert_eq!(blocks[menu]["opcode"], json!("microbit_menu_buttons"));
+        assert_eq!(blocks[menu]["shadow"], json!(true));
+        assert_eq!(blocks[menu]["fields"]["buttons"], json!(["A", null]));
+        assert_eq!(hat("ev3_whenDistanceLessThan")["inputs"]["DISTANCE"], json!([1, [4, "10"]]));
+        assert_eq!(hat("ev3_whenDistanceLessThan")["next"].is_string(), true);
+        assert_eq!(blocks[hat("microbit_whenGesture")["inputs"]["GESTURE"][1].as_str().unwrap()]["fields"]["gestures"], json!(["shaken", null]));
+
+        let error = |body: &str| compile_source(&format!("use Scratch.Extension.Ev3 as Ev3\nuse Scratch.Extension.Microbit as Microbit\n{body}")).unwrap_err();
+        assert!(error("event Ev3.whenDistanceLessThan { }").contains("expects 1 selector value"));
+        assert!(error("event Ev3.whenDistanceLessThan(\"far\") { }").contains("must be a number literal"));
+        assert!(error("event Microbit.whenButtonPressed(\"A\", \"B\") { }").contains("expects 1 selector value"));
+        assert!(error("var s: text = \"A\"\nevent Microbit.whenButtonPressed(s) { }").contains("literal"));
+        // A menu choice may also be written as a number.
+        assert!(compile_source("use Scratch.Extension.Ev3 as Ev3\nevent Ev3.whenButtonPressed(2) { }").is_ok());
+    }
+
+    #[test]
+    fn turbowarp_only_extensions_need_the_turbowarp_runtime() {
+        let source = "use Scratch.Extension.TurboWarp as TW\nvar key: text = TW.getLastKeyPressed()";
+        let error = compile_source_for_runtime(source, Runtime::Scratch).unwrap_err();
+        assert!(error.contains("\"tw\"") && error.contains("not available in the scratch runtime"), "{error}");
+        let (project, _, _) = compile_source_for_runtime(source, Runtime::TurboWarp).unwrap();
+        assert_eq!(project["extensions"], json!(["tw"]));
+    }
+
+    #[test]
+    fn extension_ids_come_from_the_catalog_not_from_opcode_prefixes() {
+        assert_eq!(extension_for_opcode("pen_penDown"), Some("pen"));
+        assert_eq!(extension_for_opcode("music_menu_DRUM"), Some("music"));
+        assert_eq!(extension_for_opcode("videoSensing_videoOn"), Some("videoSensing"));
+        assert_eq!(extension_for_opcode("penguin_walk"), None);
+        assert_eq!(extension_for_opcode("motion_movesteps"), None);
+        for block in builtin_blocks() {
+            if let Some(extension) = block.extension {
+                assert_eq!(extension_for_opcode(block.opcode), Some(extension), "{}", block.name);
+            }
+        }
+    }
+
+    #[test]
     fn resolves_unit_enum_variants_to_typed_numeric_tags() {
         let source = r#"
 enum State { Title, Playing, Paused }
@@ -1243,5 +1350,53 @@ mod array_tests_support {
             .values()
             .filter_map(|block| block["opcode"].as_str().map(str::to_string))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod sprite_variable_tests {
+    use super::*;
+
+    fn has(target: &Value, kind: &str, name: &str) -> bool {
+        target[kind].as_object().unwrap().values().any(|entry| entry[0] == name)
+    }
+
+    #[test]
+    fn sprite_declarations_are_stored_on_the_sprite() {
+        let source = "use Scratch.Generics.List as SList
+class Point { public var x: int = 3 }
+var score: int = 0
+sprite var hp: int = 10
+sprite const names: Array<text> = [\"a\", \"b\"]
+sprite var bag: SList = SList.new()
+sprite var origin: Point = Point()
+fn hit() { hp -= 1 }
+hit()
+bag.add(names[0])
+origin.x += 1
+var sprite: int = 1
+sprite = sprite + hp";
+        let (project, _, _) = compile_source(source).expect("sprite declarations should compile");
+        let (stage, sprite) = (&project["targets"][0], &project["targets"][1]);
+        for (kind, name) in [("variables", "hp"), ("variables", "origin_x"), ("lists", "names"), ("lists", "bag")] {
+            assert!(has(sprite, kind, name) && !has(stage, kind, name), "{name}");
+        }
+        // `sprite` stays usable as a name.
+        assert!(has(stage, "variables", "score") && has(stage, "variables", "sprite"));
+        let names = sprite["lists"].as_object().unwrap().values().find(|entry| entry[0] == "names").unwrap();
+        assert_eq!(names[1], json!(["a", "b"]));
+    }
+
+    #[test]
+    fn sprite_declarations_are_rejected_outside_module_scope() {
+        for source in [
+            "fn f() { sprite var x: int = 1 }",
+            "event Scratch.Events.greenFlag { sprite var x: int = 1 }",
+            "if true { sprite const x: int = 1 }",
+        ] {
+            let error = compile_source(source).unwrap_err();
+            assert!(error.contains("must be declared at module scope"), "{error}");
+        }
+        assert!(compile_source("sprite const x: int = 1\nx = 2").is_err());
     }
 }

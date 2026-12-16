@@ -377,6 +377,32 @@ fn builtin_name_at(tokens: &[SourceToken], index: usize) -> Option<String> {
         .find_map(|(local, canonical)| (local == name).then_some(canonical))
 }
 
+/// The built-in block and argument index whose argument would start after `tokens`.
+fn builtin_argument_at_end(tokens: &[SourceToken]) -> Option<(String, usize)> {
+    if !matches!(tokens.last()?.text.as_str(), "(" | ",") {
+        return None;
+    }
+    let mut depth = 0;
+    let mut argument = 0;
+    for (index, token) in tokens.iter().enumerate().rev() {
+        if token.kind != SourceTokenKind::Symbol {
+            continue;
+        }
+        match token.text.as_str() {
+            ")" | "]" | "}" => depth += 1,
+            "(" if depth == 0 => {
+                let callee = index.checked_sub(1)?;
+                return builtin_name_at(tokens, callee).map(|name| (name, argument));
+            }
+            "[" | "{" if depth == 0 => return None,
+            "(" | "[" | "{" => depth -= 1,
+            "," if depth == 0 => argument += 1,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn imported_scratch_type_at(tokens: &[SourceToken], index: usize) -> Option<String> {
     let name = qualified_identifier_name(tokens, index)?;
     if matches!(

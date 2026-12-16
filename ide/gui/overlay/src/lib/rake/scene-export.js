@@ -60,6 +60,53 @@ const list = (items, indent) => {
     return `[\n${items.map(item => `${indent}    ${item},`).join('\n')}\n${indent}]`;
 };
 
+const monitorLines = monitors => (monitors || []).map(monitor => {
+    const properties = [];
+    if (monitor.position) properties.push(`position: (${monitor.position.map(number).join(', ')})`);
+    if (monitor.size) properties.push(`size: (${monitor.size.map(number).join(', ')})`);
+    if (monitor.maximized) properties.push('maximized: true');
+    if (!monitor.visible) properties.push('visible: false');
+    return `        monitor ${monitor.name} { ${properties.join(', ')} }`;
+});
+
+// Scratch's Stage, which monitor positions are stored for whatever the player's size is.
+const STAGE = [480, 360];
+const isNumber = value => typeof value === 'number' && Number.isFinite(value);
+const clamp = (value, max) => Math.min(Math.max(value, 0), max);
+
+/**
+ * The `monitor` blocks of one target, from the VM's monitor state.
+ *
+ * Only variables compiled from Rake sources are kept, because a `.rks` monitor must name one
+ * that a script declares. A hidden monitor is kept only when the scene already declared it.
+ */
+export const exportMonitors = (runtime, target, previousMonitors) => {
+    const declared = new Set((previousMonitors || []).map(monitor => monitor.name));
+    const offset = [((runtime.stageWidth || STAGE[0]) - STAGE[0]) / 2, ((runtime.stageHeight || STAGE[1]) - STAGE[1]) / 2];
+    const result = [];
+    for (const record of runtime.getMonitorState().values()) {
+        const list = record.opcode === 'data_listcontents';
+        if (!list && record.opcode !== 'data_variable') continue;
+        if (target.isStage ? (record.targetId || record.spriteName) : record.targetId !== target.id) continue;
+        const name = record.params && record.params[list ? 'LIST' : 'VARIABLE'];
+        if (!/^t\d+s\d+_/.test(record.id) || !/^[A-Za-z_]\w*$/.test(name || '') || name.startsWith('__rake_')) continue;
+        if (!record.visible && !declared.has(name)) continue;
+        const monitor = {name, visible: record.visible, maximized: record.mode === 'large'};
+        if (isNumber(record.x) && isNumber(record.y)) {
+            monitor.position = [record.x, record.y].map((value, axis) => clamp(value - offset[axis], STAGE[axis]));
+        }
+        if (list) {
+            const size = [Math.min(record.width || 100, STAGE[0]), Math.min(record.height || 200, STAGE[1])];
+            monitor.maximized = Boolean(monitor.position) &&
+                monitor.position.every(value => value === 0) && size.every((value, axis) => value === STAGE[axis]);
+            if (monitor.maximized) delete monitor.position;
+            else monitor.size = size;
+        }
+        result.push(monitor);
+    }
+    return result;
+};
+
 /** Format a scene model as `.rks` source. */
 export const formatScene = scene => {
     const lines = [`// Exported from the Stage by the Rake IDE.`, `scene ${scene.name} {`];
@@ -74,6 +121,7 @@ export const formatScene = scene => {
     if (stage.scripts.length) lines.push(`        scripts: ${list(stage.scripts.map(quote), '        ')}`);
     if (stage.volume !== 100) lines.push(`        volume: ${number(stage.volume)}`);
     if (stage.tempo !== 60) lines.push(`        tempo: ${number(stage.tempo)}`);
+    lines.push(...monitorLines(stage.monitors));
     lines.push('    }');
     for (const sprite of scene.sprites) {
         lines.push('', `    sprite ${sprite.name} {`);
@@ -91,6 +139,7 @@ export const formatScene = scene => {
         if (sprite.rotationStyle !== 'all around') lines.push(`        rotation_style: ${quote(sprite.rotationStyle)}`);
         if (sprite.volume !== 100) lines.push(`        volume: ${number(sprite.volume)}`);
         if (sprite.scripts.length) lines.push(`        scripts: ${list(sprite.scripts.map(quote), '        ')}`);
+        lines.push(...monitorLines(sprite.monitors));
         lines.push('    }');
     }
     lines.push('}', '');
@@ -182,7 +231,8 @@ export const exportStageToScene = async ({vm, api, project, scenePath, sceneName
         sounds: await exportSounds(stageTarget, posix.join(assetRoot, 'Stage'), previousStage && previousStage.sounds),
         scripts: previousStage ? previousStage.scripts : [],
         volume: stageTarget.volume,
-        tempo: stageTarget.tempo || 60
+        tempo: stageTarget.tempo || 60,
+        monitors: exportMonitors(vm.runtime, stageTarget, previousStage && previousStage.monitors)
     };
 
     const sprites = [];
@@ -210,7 +260,8 @@ export const exportStageToScene = async ({vm, api, project, scenePath, sceneName
             draggable: target.draggable,
             rotationStyle: target.rotationStyle,
             volume: target.volume,
-            scripts: before ? before.scripts : []
+            scripts: before ? before.scripts : [],
+            monitors: exportMonitors(vm.runtime, target, before && before.monitors)
         });
     }
 

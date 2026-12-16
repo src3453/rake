@@ -1,0 +1,30 @@
+use Scratch.Events.*
+
+// Shared by the Stage and every sprite.
+var alive: int = 0
+
+// Owned by this sprite. Each clone gets its own copy when it is created.
+sprite var clone_id: int = 0
+sprite var speed: float = 2
+sprite var trail: Array<float> = []
+sprite const limit: int = 3
+
+event greenFlag {
+    while clone_id < limit {
+        clone_id += 1
+        speed = clone_id * 2
+        Scratch.Control.createCloneOf("_myself_")
+    }
+    Scratch.Looks.hide()
+}
+
+event cloneStart {
+    alive += 1
+    var step: int = 0
+    while step < 10 {
+        Scratch.Motion.move(speed)
+        trail.push(Scratch.Motion.xPosition())
+        step++
+    }
+    Scratch.Looks.say("clone " + text(clone_id) + ": " + text(trail.length()))
+}

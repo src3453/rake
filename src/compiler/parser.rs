@@ -150,6 +150,8 @@ enum EventKind {
     CloneStart,
     BackdropSwitchedTo(String),
     Message(String),
+    /// A generated hat block of a Scratch extension: its full name and selector values as text.
+    Extension { name: String, values: Vec<String> },
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +224,8 @@ enum Stmt {
     },
     VarDecl {
         token: Token,
+        /// `sprite var` / `sprite const`: owned by the sprite instead of the Stage.
+        sprite: bool,
         name_token: Token,
         name: String,
         mutable: bool,
@@ -571,6 +575,7 @@ impl Parser {
                         | Stmt::Function { .. }
                         // Literal const arrays are written into the project and run no code.
                         | Stmt::VarDecl {
+                            sprite: false,
                             mutable: false,
                             initializer: Expr { kind: ExprKind::ArrayLiteral(_), .. },
                             ..
@@ -1245,7 +1250,7 @@ impl Parser {
                 message,
             });
         }
-        if self.at("var") || self.at("const") {
+        if self.at("var") || self.at("const") || self.at_sprite_declaration() {
             return self.declaration();
         }
         if self.at("if") {
@@ -1387,7 +1392,16 @@ impl Parser {
         })
     }
 
+    /// `sprite` is a keyword only right before `var` or `const`, so it stays usable as a name.
+    fn at_sprite_declaration(&self) -> bool {
+        self.at("sprite")
+            && self.tokens.get(self.index + 1).is_some_and(|next| {
+                next.kind == TokenKind::Identifier && matches!(next.text.as_str(), "var" | "const")
+            })
+    }
+
     fn declaration(&mut self) -> Result<Stmt, String> {
+        let sprite_token = self.at_sprite_declaration().then(|| self.take());
         let keyword = self.take();
         let name_token = self.expect_identifier()?;
         let name = name_token.text.clone();
@@ -1400,7 +1414,8 @@ impl Parser {
         self.expect("=")?;
         let initializer = self.expression(1)?;
         Ok(Stmt::VarDecl {
-            token: keyword.clone(),
+            sprite: sprite_token.is_some(),
+            token: sprite_token.unwrap_or_else(|| keyword.clone()),
             name_token,
             name,
             mutable: keyword.text == "var",
